@@ -11669,10 +11669,17 @@ def _sync_protective_orders(exchange, sym: str, pos: Dict) -> bool:
                 pos['_prot_last_tp'] = new_tp
             return ok
 
-        # Only resync if SL moved meaningfully
+        # Resync if EITHER SL or TP moved meaningfully (needed by BEEsc & OppTP)
         step = float(getattr(CFG, 'PROTECTIVE_SYNC_MIN_STEP_FRAC', 0.001))
-        if (new_sl > 0 and old_sl > 0
-                and abs(new_sl - old_sl) / max(old_sl, 1e-12) < step):
+        _sl_unchanged = (
+            new_sl > 0 and old_sl > 0
+            and abs(new_sl - old_sl) / max(old_sl, 1e-12) < step
+        )
+        _tp_unchanged = (
+            new_tp > 0 and old_tp > 0
+            and abs(new_tp - old_tp) / max(old_tp, 1e-12) < step
+        )
+        if _sl_unchanged and _tp_unchanged:
             return True
         ok = _place_protective_orders(exchange, sym, pos)
         if ok:
@@ -15853,7 +15860,7 @@ def _lv_on_exchange_closed(exchange, sym, pos, rsn_hint="ExchangeClosed") -> Non
     if px > 0 and pos.get('action') in ('BUY', 'SELL'):
         if tp > 0 and ((pos['action'] == 'BUY' and px >= tp * 0.999)
                        or (pos['action'] == 'SELL' and px <= tp * 1.001)):
-            cls = "Hard TP"
+            cls = "BEEsc-breakeven" if pos.get('_be_esc_done') else "Hard TP"
         elif sl > 0 and ((pos['action'] == 'BUY' and px <= sl * 1.001)
                          or (pos['action'] == 'SELL' and px >= sl * 0.999)):
             cls = "Emergency SL"
@@ -16214,7 +16221,13 @@ def _lv_ensure_protection(exchange, sym, pos, now) -> None:
     if not getattr(CFG, 'PROTECTIVE_ORDERS_ENABLED', True):
         return
     last = pos.get('_prot_last_sl')
-    stale = (last is None) or abs(float(pos.get('sl') or 0.0) - float(last)) > 1e-9 * max(float(pos.get('sl') or 1.0), 1.0)
+    last_tp = pos.get('_prot_last_tp')
+    stale = (
+        (last is None)
+        or (last_tp is None)
+        or abs(float(pos.get('sl') or 0.0) - float(last)) > 1e-9 * max(float(pos.get('sl') or 1.0), 1.0)
+        or abs(float(pos.get('tp1') or 0.0) - float(last_tp)) > 1e-9 * max(float(pos.get('tp1') or 1.0), 1.0)
+    )
     if ((not stale) and _LV_STATE.get('prot_visible') is not False
             and now - float(pos.get('_prot_chk_ts', 0.0)) >= float(_lv_cfg('LIVE_PROT_VERIFY_S', 300.0))):
         pos['_prot_chk_ts'] = now
@@ -20802,6 +20815,91 @@ def run_live(cfg, exchange):
                 except Exception as _e:
                     log.debug(f"[OppTP] cycle hook error: {_e}")
 
+            # ══ [BREAKEVEN ESCAPE — Always-On Signal Trigger — Live] ══
+            if (getattr(CFG, 'BREAKEVEN_ESCAPE_ENABLED', False)
+                    and getattr(CFG, 'BREAKEVEN_ESCAPE_SIGNAL_ENABLED', True)
+                    and open_pos_live
+                    and 'assets' in dir()
+                    and assets):
+                try:
+                    _be_opp_sigs = deduplicate_signals(
+                        build_signals(assets, mode=cfg.mode)
+                    )
+                    for _sig_be in _be_opp_sigs:
+                        _be_sym = _sig_be.symbol
+                        if _be_sym not in open_pos_live:
+                            continue
+                        _pos_be = open_pos_live[_be_sym]
+                        if _pos_be.get('action') == _sig_be.action:
+                            continue
+                        if _pos_be.get('_be_esc_done') or _pos_be.get('_signal_sl_above_beesc'):
+                            continue
+                        _sl_d0_be = float(_pos_be.get('sl_dist_initial', 0) or 0)
+                        if _sl_d0_be <= 0:
+                            continue
+                        _ad_be = assets.get(_be_sym)
+                        if _ad_be is None or len(_ad_be.closes) < 2:
+                            continue
+                        _ci_be = len(_ad_be.closes) - 2
+                        _ets_be = float(_pos_be.get('entry_ts', 0) or 0)
+                        try:
+                            _bts_be = pd.Timestamp(_ad_be.timestamps[_ci_be])
+                            if _bts_be.tz is None:
+                                _bts_be = _bts_be.tz_localize('UTC')
+                            if _ets_be <= 0 or float(_bts_be.timestamp()) <= _ets_be:
+                                continue
+                        except Exception:
+                            continue
+                        try:
+                            _tk_be = exchange.fetch_ticker(_be_sym)
+                            _live_px_be = float(_tk_be.get('last') or 0)
+                        except Exception:
+                            _live_px_be = 0.0
+                        if _live_px_be > 0:
+                            if ((_pos_be['action'] == 'BUY' and _live_px_be >= float(_pos_be['entry']))
+                                    or (_pos_be['action'] == 'SELL' and _live_px_be <= float(_pos_be['entry']))):
+                                continue
+                        _p_be = float(_ad_be.closes[_ci_be])
+                        _be_trig, _be_rsn = _should_breakeven_escape(
+                            _ad_be, _ci_be, _p_be,
+                            _pos_be['action'], float(_pos_be['entry']),
+                            _sl_d0_be, sig_opp=_sig_be,
+                            pos=_pos_be,
+                        )
+                        if _be_trig:
+                            _tp_new_be = _apply_breakeven_escape(
+                                _pos_be['action'], float(_pos_be['entry']),
+                                _sl_d0_be, float(_pos_be['tp1']),
+                                bool(_pos_be.get('_partial_taken', False))
+                            )
+                            if _tp_new_be is not None:
+                                _old_be = float(_pos_be['tp1'])
+                                _pos_be['tp1'] = _tp_new_be
+                                _pos_be['_be_esc_done'] = True
+                                _pos_be['_be_orig_tp1'] = _old_be
+                                if _pos_be['action'] == "BUY":
+                                    _pos_be['_be_low'] = float(_p_be)
+                                else:
+                                    _pos_be['_be_high'] = float(_p_be)
+                                log.info(
+                                    f"[BEEsc-LV-Sig] {_be_sym} "
+                                    f"{_pos_be['action']} "
+                                    f"TP {_old_be:.6f} → {_tp_new_be:.6f} "
+                                    f"({_be_rsn})"
+                                )
+                                try:
+                                    if getattr(CFG, 'PROTECTIVE_ORDERS_ENABLED', True):
+                                        _sync_protective_orders(
+                                            exchange, _be_sym, _pos_be)
+                                except Exception:
+                                    pass
+                                try:
+                                    _lv_save_state(state_file, open_pos_live)
+                                except Exception:
+                                    pass
+                except Exception as _e:
+                    log.debug(f"[BEEsc-LV-Sig] always-on hook error: {_e}")
+
             # 2. اقتناص ودخول صفقات جديدة
             # ══ [SAFETY-FIX] Continuous concurrency scaling + recovery floor ══
             # السبب: العتبات الثابتة السابقة (0.05/0.10) أنشأت حلقة مغلقة:
@@ -20888,65 +20986,7 @@ def run_live(cfg, exchange):
                             continue
                         _maybe_adapt_tp_live(_pos_o, _sig_o, _ad_o, exchange)
 
-                # ══ [BREAKEVEN ESCAPE — Signal Trigger — Live] ══
-                if (getattr(CFG, 'BREAKEVEN_ESCAPE_ENABLED', False)
-                        and open_pos_live):
-                    for _sig_be in sigs:
-                        if _sig_be.symbol not in open_pos_live:
-                            continue
-                        _pos_be = open_pos_live[_sig_be.symbol]
-                        if _pos_be.get('action') == _sig_be.action:
-                            continue
-                        if _pos_be.get('_be_esc_done'):
-                            continue
-                        _sl_d0_be = float(_pos_be.get('sl_dist_initial', 0))
-                        if _sl_d0_be <= 0:
-                            continue
-                        _ad_be = assets.get(_sig_be.symbol)
-                        _ci_be = (max(0, len(_ad_be.closes) - 2)
-                                  if _ad_be is not None
-                                  else int(_sig_be.close_idx))
-                        _p_be = (float(_ad_be.closes[_ci_be])
-                                 if _ad_be is not None
-                                 and 0 <= _ci_be < len(_ad_be.closes)
-                                 else float(_sig_be.price))
-                        _be_trig, _be_rsn = _should_breakeven_escape(
-                            _ad_be, _ci_be, _p_be,
-                            _pos_be['action'], float(_pos_be['entry']),
-                            _sl_d0_be, sig_opp=_sig_be,
-                            pos=_pos_be,   # ← MFE-guard
-                        )
-                        if _be_trig:
-                            _tp_new_be = _apply_breakeven_escape(
-                                _pos_be['action'], float(_pos_be['entry']),
-                                _sl_d0_be, float(_pos_be['tp1']),
-                                bool(_pos_be.get('_partial_taken', False))
-                            )
-                            if _tp_new_be is not None:
-                                _old_be = float(_pos_be['tp1'])
-                                _pos_be['tp1'] = _tp_new_be
-                                _pos_be['_be_esc_done'] = True
-                                _pos_be['_be_orig_tp1'] = _old_be
-                                if _pos_be['action'] == "BUY":
-                                    _pos_be['_be_low'] = float(_p_be)
-                                else:
-                                    _pos_be['_be_high'] = float(_p_be)
-                                log.info(
-                                    f"[BEEsc-LV-Sig] {_sig_be.symbol} "
-                                    f"{_pos_be['action']} "
-                                    f"TP {_old_be:.6f} → {_tp_new_be:.6f} "
-                                    f"({_be_rsn})"
-                                )
-                                try:
-                                    if getattr(CFG, 'PROTECTIVE_ORDERS_ENABLED', True):
-                                        _sync_protective_orders(
-                                            exchange, _sig_be.symbol, _pos_be)
-                                except Exception:
-                                    pass
-                                try:
-                                    _lv_save_state(state_file, open_pos_live)
-                                except Exception:
-                                    pass
+                # [BEEsc-LV-Sig] handled above (always-on)
 
                 # ══ [SIGNAL-SL] رفع SL من إشارة جديدة (نفس الاتجاه) ══
                 if (getattr(CFG, 'SIGNAL_BASED_SL_ENABLED', False)
@@ -22806,6 +22846,7 @@ if __name__=="__main__":
 # python trading_published_pro_1h.py --mode backtest --nassets 100 --timeframe 4h --enable-sell --sell-gauge-pct 100 --tp-mult 7 --sl-widen-mult 0.8 --partial-tp-r 3 --maxcon 5 --workers 4 --history-days 730 --po-wait-s 300 --be-escape --be-escape-move-r 0.3 --be-escape-min-profit-r 0.1 --no-be-escape-ema --no-dynamic-trail --heat-max 0.05 --capital 10 --rule-filter --rule-min-score 3  --history-days 365 --timeframe 1h --no-reentry-cooldown --analytics
 
 # [LIVE-PARITY-FIXES] applied
+# [LIVE-BEESC-FIX-APPLIED]
 # [LIVE-PARITY-SPEED-APPLIED]
 # [LIVE-SIGNAL-ONCE-APPLIED]
 # [LIVE-TRAIL-PROT-FIX-APPLIED]
