@@ -6024,7 +6024,7 @@ def build_signals(assets, mode="backtest"):
                 if getattr(CFG, 'SELL_ONLY', False):
                     continue
             # [ABLATION-2c] softer deviation gate
-            if abs(_z_dev) < 1.5:
+            if abs(_z_dev) < 2.0:
                 continue
             action = "BUY" if _z_dev < 0 else "SELL"
 

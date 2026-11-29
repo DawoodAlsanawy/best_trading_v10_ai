@@ -261,7 +261,7 @@ class Config:
     timeframe: str = "1h"
     history_days: int = 730
 
-    N: int = 6; W: int = 20; L: int = 10; K: int = 8
+    N: int = 12; W: int = 20; L: int = 10; K: int = 8
     EMA_SPAN: int = 200; ATR_PERIOD: int = 14
 
     W_CURV: float=1.0; W_VOL: float=1.0; W_ENTROPY: float=2.0

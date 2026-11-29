@@ -749,7 +749,7 @@ class Config:
     # often BELOW the SL distance. So SL moved above entry on tiny moves
     # and killed 52% of trades with a "profitable SL" that capped gains.
     # New design: trailing only activates after N × sl_dist_initial of MFE.
-    TRAIL_ACTIVATE_AT_R: float = 1.5    # activate at +1R of profit
+    TRAIL_ACTIVATE_AT_R: float = 1.0    # activate at +1R of profit
 
     # ══ [FIX 2 — REGIME FILTER] ══
     # Skip signals when EMA200 slope (over lookback) is too steep
@@ -6006,8 +6006,8 @@ def build_signals(assets, mode="backtest"):
             P_activation = np.exp(-fric_val / (force_mag * T_info))
             
             # لا ندخل إلا إذا كان احتمال التفاعل والتغلب على الاحتكاك الحراري أكبر من 35%
-#            if P_activation < 0.20: 
-#                continue
+            if P_activation < 0.1: 
+                continue
 
             # ══ [ABLATION-1] Direction from mean-reversion in σ units ══
             _z_win = ad.closes[max(0, ci - CFG.N): ci]
@@ -6029,7 +6029,7 @@ def build_signals(assets, mode="backtest"):
                 if getattr(CFG, 'SELL_ONLY', False):
                     continue
             # [ABLATION-2c] softer deviation gate
-            if abs(_z_dev) < 2.0:
+            if abs(_z_dev) < 1.5:
                 continue
             action = "BUY" if _z_dev < 0 else "SELL"
 
