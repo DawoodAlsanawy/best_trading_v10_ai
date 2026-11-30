@@ -315,7 +315,7 @@ class Config:
     DRAWDOWN_REDUCE_AT_70: float=0.50   # [ABL3c] 0.70 -> 0.50
 
     MAX_CONCURRENT_ASSETS: int   = 3   # [ABL6] 5 -> 3
-    CORRELATION_THRESHOLD: float = 0.90
+    CORRELATION_THRESHOLD: float = 0.70
 
     MAX_HOLD_BARS: int = 2000
 
@@ -586,7 +586,7 @@ class Config:
     #   2.0 → recommended starting point
     #   2.5 → aggressive widening (fewer SL hits, larger drawdowns)
     SL_WIDEN_MULT: float = 1.5
-    MAX_SL_FRAC = 0.012
+    MAX_SL_FRAC = 0.01
 
     # ══ [ADAPTIVE FIX #3] Tick-based penetration ══
     # WIF has 0.254 ticks/bps → 1 bps < 1 tick → orders can't fill properly.
@@ -606,7 +606,7 @@ class Config:
     LIQ_SAFETY_MULT: float = 1.5          # SL gap × this < Liq gap
     LIQ_EMERGENCY_PROGRESS: float = 0.7    # 70% toward Liq → emergency exit
     LIQ_FALLBACK_MMR: float = 0.02         # 2% if exchange MMR unavailable
-    LIQ_ENABLED: bool = False               # master switch (for testing)
+    LIQ_ENABLED: bool = True               # master switch (for testing)
     # ══ [LAYER 7 — Broker-side protective orders] ══
     PROTECTIVE_ORDERS_ENABLED: bool = True
     PROTECTIVE_WORKING_TYPE: str = "MARK_PRICE"
@@ -1018,12 +1018,12 @@ class Config:
     # Main TF gives (action, target, close_idx).
     # Sub-bar TF confirms entry via TOUCH → BOUNCE.
     REVERSAL_CONFIRM_ENABLED: bool = False
-    REVERSAL_TOUCH_SUBBARS:  int   = 48       # 5h @ 15m sub-bar
-    REVERSAL_BOUNCE_SUBBARS: int   = 48        # 1h @ 15m sub-bar
+    REVERSAL_TOUCH_SUBBARS:  int   = 20       # 5h @ 15m sub-bar
+    REVERSAL_BOUNCE_SUBBARS: int   = 4        # 1h @ 15m sub-bar
     REVERSAL_MAX_HOURS:      float = 24.0     # signal validity window
     REVERSAL_CONFIRM_MODE:   str   = "close_back"
-    REVERSAL_CONFIRM_KAPPA:  float = 0.35     # for sigma_bounce mode
-    REVERSAL_FILL_AT:        str   = "close"  # [REV-FIX v1] realizable: confirm-bar close (was "target")
+    REVERSAL_CONFIRM_KAPPA:  float = 0.20     # for sigma_bounce mode
+    REVERSAL_FILL_AT:        str   = "target"  # [REV-FIX v1] realizable: confirm-bar close (was "target")
 
     # ══ [ESCAPE] Physics-based switch from GTX to Market ══
     # The decision uses two quantities derived from stored signal-time
@@ -1782,7 +1782,7 @@ _SUBBARS_TF_MAP = {
     "30m": "5m",   # 6 sub-bars
     "1h":  "5m",   # 12 sub-bars
     "2h":  "15m",  # 8 sub-bars
-    "4h":  "15m",  # 16 sub-bars
+    "4h":  "5m",  # 16 sub-bars
     "6h":  "30m",  # 12 sub-bars
     "8h":  "30m",  # 16 sub-bars
     "12h": "1h",   # 12 sub-bars
@@ -6001,7 +6001,7 @@ def build_signals(assets, mode="backtest"):
             P_activation = np.exp(-fric_val / (force_mag * T_info))
             
             # لا ندخل إلا إذا كان احتمال التفاعل والتغلب على الاحتكاك الحراري أكبر من 35%
-#            if P_activation < 0.1:
+#            if P_activation < 0.20: 
 #                continue
 
             # ══ [ABLATION-1] Direction from mean-reversion in σ units ══
@@ -7703,11 +7703,7 @@ def _advance(pos, ad, to_ci, partial_cb=None, opp_by_sym_ci=None):
                                  if pos.entry_px > 0 and pos.sl_dist_initial > 0
                                  else 0.01)
                 _act_at_r = float(getattr(CFG, 'TRAIL_ACTIVATE_AT_R', 1.0))
-                # _ta_eff = _sl_frac_init * _act_at_r
-                _ta_eff = max(
-                    _sl_frac_init * CFG.TRAIL_ACTIVATE_AT_R,
-                    CFG.TRAIL_ACTIVATE_MFE         # حد أدنى مطلق
-                )
+                _ta_eff = _sl_frac_init * _act_at_r
                 if CFG.TRAIL_ENABLED and pos.mfe_frac >= _ta_eff:
                     if sig.action == "BUY":
                         peak = pos.peak_price if pos.peak_price > 0 else pos.entry_px
@@ -7775,11 +7771,7 @@ def _advance(pos, ad, to_ci, partial_cb=None, opp_by_sym_ci=None):
                              if pos.entry_px > 0 and pos.sl_dist_initial > 0
                              else 0.01)
             _act_at_r = float(getattr(CFG, 'TRAIL_ACTIVATE_AT_R', 1.0))
-            # _ta_eff = _sl_frac_init * _act_at_r
-            _ta_eff = max(
-                _sl_frac_init * CFG.TRAIL_ACTIVATE_AT_R,
-                CFG.TRAIL_ACTIVATE_MFE         # حد أدنى مطلق
-            )
+            _ta_eff = _sl_frac_init * _act_at_r
             if CFG.TRAIL_ENABLED and pos.mfe_frac >= _ta_eff:
                 if sig.action == "BUY":
                     peak = pos.peak_price if pos.peak_price > 0 else pos.entry_px
@@ -22860,7 +22852,7 @@ if __name__=="__main__":
     main()
 
 # to run the project use the command 
-# python trading_published_pro_1h.py --mode backtest --nassets 100 --timeframe 4h --enable-sell --sell-gauge-pct 100 --tp-mult 7 --sl-widen-mult 0.8 --partial-tp-r 3 --maxcon 5 --workers 4 --history-days 730 --po-wait-s 300 --be-escape --be-escape-move-r 0.3 --be-escape-min-profit-r 0.1 --no-be-escape-ema --no-dynamic-trail --heat-max 0.05 --capital 10 --rule-filter --rule-min-score 3  --history-days 365 --timeframe 1h --no-reentry-cooldown --analytics
+# trading_published_pro_1h_fixed_LV_v4.py --nassets 100 --timeframe 4h --enable-sell --sell-gauge-pct 100 --tp-mult 7 --sl-widen-mult 0.8 --partial-tp-r 3 --maxcon 4 --workers 4 --history-days 730 --po-wait-s 300 --be-escape --be-escape-move-r 0.3 --be-escape-min-profit-r 0.1 --no-be-escape-ema --no-dynamic-trail --heat-max 0.05 --capital 14.14 --rule-filter --rule-min-score 3  --history-days 185 --timeframe 1h --analytics
 
 # [LIVE-PARITY-FIXES] applied
 # [LIVE-BEESC-FIX-APPLIED]
