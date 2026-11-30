@@ -1,0 +1,28 @@
+[Unit]
+Description=Trading Bot Service
+After=network.target
+
+[Service]
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu
+# هذا هو أمر التشغيل. ضع أمرك الكامل هنا.
+# مثال: ExecStart=/home/ubuntu/venv/bin/python3 /home/ubuntu/trading_2_live4_claude2_v4_micro.py --mode live --api-key ... --api-secret ...
+
+# ExecStart=/home/ubuntu/venv/bin/python3 /home/ubuntu/trading_published_pro_v1.py --nassets 100 --timeframe 4h --enable-sell --sell-gauge-pct 100 --tp-mult 7 --sl-widen-mult 0.8 --partial-tp-r 3 --maxcon 5 --workers 4 --history-days 730 --po-wait-s 300 --be-escape --be-escape-move-r 0.3 --be-escape-min-profit-r 0.1 --no-be-escape-ema --no-dynamic-trail --heat-max 0.15 --capital 20 --rule-filter --rule-min-score 3  --history-days 730 --no-reentry-cooldown --analytics 
+
+# timeframe 1h
+
+#ExecStart=/home/ubuntu/venv/bin/python3 /home/ubuntu/trading_published_pro_1h.py --nassets 100 --timeframe 4h --enable-sell --sell-gauge-pct 100 --tp-mult 7 --sl-widen-mult 0.8 --partial-tp-r 3 --maxcon 4 --workers 4 --history-days 730 --po-wait-s 300 --be-escape --be-escape-move-r 0.3 --be-escape-min-profit-r 0.1 --no-be-escape-ema --no-dynamic-trail --heat-max 0.05 --capital 20.06 --rule-filter --rule-min-score 3  --history-days 185 --timeframe 1h --no-reentry-cooldown --analytics
+
+# new version
+
+ExecStart=/home/ubuntu/venv/bin/python3 /home/ubuntu/trading_published_pro_1h_fixed_LV_v4.py --nassets 100 --timeframe 4h --enable-sell --sell-gauge-pct 100 --tp-mult 7 --sl-widen-mult 0.8 --partial-tp-r 3 --maxcon 4 --workers 4 --history-days 730 --po-wait-s 300 --be-escape --be-escape-move-r 0.3 --be-escape-min-profit-r 0.1 --no-be-escape-ema --no-dynamic-trail --heat-max 0.05 --capital 14.14 --rule-filter --rule-min-score 3  --history-days 185 --timeframe 1h --analytics
+
+Restart=always
+RestartSec=10
+StandardOutput=append:/home/ubuntu/bot.log
+StandardError=append:/home/ubuntu/bot.log
+
+[Install]
+WantedBy=multi-user.target
