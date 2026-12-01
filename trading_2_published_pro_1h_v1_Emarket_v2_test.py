@@ -520,7 +520,7 @@ class Config:
     #   Stage 2: إن لم يمتلئ، وُجد زخم مؤيد + إشارة حيّة → ادخل بسعر
     #            السوق، وأعد بناء SL/TP من S_new = p - friction_drag.
     # عند UNIFIED_ENTRY_ENABLED=False، يعمل البوت كما كان (PO_FIXED_PRICE).
-    UNIFIED_ENTRY_ENABLED: bool = False
+    UNIFIED_ENTRY_ENABLED: bool = True
     UNIFIED_WAIT_BARS_1H: int = 1            # نافذة Stage 1 (بوحدات 1h)
     UNIFIED_MAX_AGE_BARS_1H: int = 4        # أقصى عمر للإشارة (Stage 2)
     UNIFIED_MOMENTUM_KAPPA: float = 0.50     # عتبة الزخم المؤيد (× σ_bar)
@@ -762,7 +762,7 @@ class Config:
     # often BELOW the SL distance. So SL moved above entry on tiny moves
     # and killed 52% of trades with a "profitable SL" that capped gains.
     # New design: trailing only activates after N × sl_dist_initial of MFE.
-    TRAIL_ACTIVATE_AT_R: float = 1.5    # activate at +1R of profit
+    TRAIL_ACTIVATE_AT_R: float = 1.7    # activate at +1R of profit
 
     # ══ [FIX 2 — REGIME FILTER] ══
     # Skip signals when EMA200 slope (over lookback) is too steep
@@ -6043,7 +6043,7 @@ def build_signals(assets, mode="backtest"):
                 if getattr(CFG, 'SELL_ONLY', False):
                     continue
             # [ABLATION-2c] softer deviation gate
-            if abs(_z_dev) < 2.0:
+            if abs(_z_dev) < 2.1:
                 continue
             action = "BUY" if _z_dev < 0 else "SELL"
 

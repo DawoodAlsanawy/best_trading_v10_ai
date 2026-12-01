@@ -1,0 +1,1394 @@
+==============================================================================
+FILE: trading_2_published_pro_1h_v1_Emarket_v2.py  |  Total lines: 23888
+SYNTAX CHECK: PASS
+DEP websocket : OK (v=1.9.2)
+DEP numba     : OK (v=0.67.0)
+DEP ccxt      : OK (v=4.5.85)
+DEP sklearn   : OK (v=1.9.1)
+DEP pandas    : OK (v=3.0.5)
+DEP numpy     : OK (v=2.5.3)
+
+=== [1] APPLIED MARKERS ===
+    1: # ═══ [REV-SUBBAR-ENTRY-APPLIED] ═══
+    2: # ═══ [DOTENV-APPLIED] ═══
+    3: # [RESCUE-EXIT-APPLIED]
+    4: # [LIVE-PERF-FIX-APPLIED]
+    5: # [ANALYTICS-V1-APPLIED]
+    6: # [TRAIL-SUBBARS-ONLY-APPLIED]
+    7: # [SIGNAL-BASED-SL-APPLIED]
+23794: # [LIVE-PARITY-FIXES] applied
+23795: # [MICRO-PHYSICS-GUARDIAN-APPLIED]
+23796: # [LEVEL1-LIVE-SAFETY-APPLIED]
+
+=== [2] TOP IMPORTS (lines 1..60) ===
+   19: import threading as _th2
+   20: import argparse, json, logging, os, time, warnings
+   22:     import websocket as _ws_client
+   27: import pickle
+   28: import hashlib
+   29: from collections import defaultdict
+   30: from concurrent.futures import ThreadPoolExecutor, as_completed, ProcessPoolExecutor
+   31: from dataclasses import dataclass, field
+   32: from datetime import datetime, timedelta, timezone
+   33: from typing import Dict, List, Optional, Tuple
+   34: import traceback
+   35: import numpy as np
+   36: import pandas as pd
+   37: from scipy.stats import kurtosis, linregress, skew
+   38: from sklearn.cluster import KMeans
+   40: # ══ [LEVEL-2] Numba optional import with graceful fallback ══
+   42:     from numba import njit
+   54: import matplotlib
+   56: import matplotlib.gridspec as gridspec
+   57: import matplotlib.pyplot as plt
+
+=== [3] CONFIG SETTINGS ===
+  292:     INITIAL_CAPITAL: float = 10.0 # الانطلاق بـ 10$
+  296:     LIVE_TRADING_CAPITAL: float = 0.0
+  323:     MAX_CONCURRENT_ASSETS: int   = 3   # [ABL6] 5 -> 3
+  328:     TOPO_DIV_THRESHOLD: float = 0.05
+  330:     K_MIN: int = 30 # 4h
+  331:     K_MAX: int = 60 # 4h
+  333:     # K_MIN: int = 50    # 1h
+  334:     # K_MAX: int = 100    # 1h
+  352:     LIVE_POLL_SECS: int=5 ; LIVE_ORDER_TYPE: str = "MARKET"
+  408:     PO_PENETRATION_BPS: float = 1.0      # match backtest's FILL_PENETRATION_BPS
+  409:     PO_MAX_WAIT_S: int = 0 # 200              # entry wait time (per attempt)
+  410:     PO_EXIT_MAX_WAIT_S: int = 45          # reduced from 180 to prevent long blocking
+  411:     PO_REPRICE_S: float = 3.0            # cancel/replace interval
+  412:     PO_FILL_THRESHOLD: float = 0.50      # accept partial if ≥ 50%
+  413:     PO_EXIT_FALLBACK_MARKET: bool = True # exit → market after timeout
+  414:     PO_DRIFT_BPS: float = 0.5            # reprice if target drifts > this
+  418:     # True  → SL يتحرك مع السعر بعد الوصول إلى TRAIL_ACTIVATE_AT_R.
+  423:     TRAIL_ENABLED: bool = True
+  429:     TRAIL_USE_SUBBARS_ONLY: bool = False
+  430:     TRAIL_ACTIVATE_MFE: float = 0.004    # activate after 0.4% MFE
+  431:     TRAIL_DISTANCE: float = 0.0015        # trail 0.3% below peak
+  432:     TRAIL_MIN_STEP: float = 0.0005       # only move SL if improvement ≥ 0.05%
+  435:     PORTFOLIO_HEAT_MAX: float = 0.10       # 10% total risk-at-SL across all slots
+  475:     TRAIL_DYNAMIC: bool = True
+  476:     TRAIL_KAPPA: float = 0.30                # tuned to 1h timeframe
+  477:     TRAIL_MIN_FRAC: float = 0.002
+  478:     TRAIL_MAX_FRAC: float = 0.008
+  479:     TRAIL_ACT_KAPPA: float = 0.40            # tuned to 1h timeframe
+  480:     TRAIL_ACT_MIN_FRAC: float = 0.003
+  481:     TRAIL_ACT_MAX_FRAC: float = 0.012
+  488:     RULE_FILTER_ENABLED: bool = False
+  489:     RULE_REJECT_RVOL24_PCT: float = 0.33    # reject if below this quantile
+  490:     RULE_REJECT_DIST_HIGH_PCT: float = 0.66 # reject if above this quantile
+  491:     RULE_REJECT_TF_STD_PCT: float = 0.66
+  492:     RULE_REJECT_RANGE_POS_PCT: float = 0.66
+  493:     RULE_MIN_SCORE: int = 2                  # reject if #rules matched >= this
+  495:     REENTRY_COOLDOWN_BARS: int = 3     # bars to wait after exit on same symbol
+  496:     REENTRY_COOLDOWN_ENABLED: bool = True
+  498:     LIVE_ASSET_CACHE_ENABLED: bool = True
+  499:     LIVE_ASSET_CACHE_MAX: int = 40           # max entries (safety)
+  501:     PO_FIXED_PRICE: bool = False              # use sig.price, hold it fixed
+  519:     #   Stage 1: أمر Limit عند tunnel_entry_p، انتظر UNIFIED_WAIT_BARS_1H.
+  522:     # عند UNIFIED_ENTRY_ENABLED=False، يعمل البوت كما كان (PO_FIXED_PRICE).
+  523:     UNIFIED_ENTRY_ENABLED: bool = True
+  524:     UNIFIED_WAIT_BARS_1H: int = 1            # نافذة Stage 1 (بوحدات 1h)
+  525:     UNIFIED_MAX_AGE_BARS_1H: int = 4        # أقصى عمر للإشارة (Stage 2)
+  526:     UNIFIED_MOMENTUM_KAPPA: float = 0.50     # عتبة الزخم المؤيد (× σ_bar)
+  527:     UNIFIED_REQUIRE_FRESH_SIGNAL: bool = True
+  528:     UNIFIED_FRESH_SCORE_FRAC: float = 0.85   # حداثة الإشارة (نسبة)
+  530:     PO_MAX_ATTEMPTS: int = 3              # reduced from 5 (rate-limit safety)
+  531:     PO_MAX_DRIFT_BPS: float = 10.0 # 5.0
+  532:     PO_MIN_ACCEPT_RATIO: float = 0.01     # reject below 50% (was 0.15, comment was misleading)
+  535:     PENDING_ENABLED: bool = True
+  536:     PENDING_FILE_PREFIX: str = "pending_orders"
+  537:     PENDING_MAX_PER_CYCLE: int = 3        # cap new placements per loop
+  538:     PENDING_REST_CHECK_EVERY: int = 2     # check each pending order every N loops
+  582:     K_MIN_TRAIN_POINTS_PER_CLUSTER: int = 100
+  594:     SL_WIDEN_MULT: float = 1.5
+  595:     MAX_SL_FRAC = 0.015
+  599:     PO_USE_TICK_PENETRATION: bool = True
+  608:     LIVE_HISTORY_DAYS: int = 730
+  609:     LIVE_TAIL_BARS: int = 800
+  610:     LIVE_MIN_BARS_FOR_PROCESS: int = 300
+  617:     PROTECTIVE_ORDERS_ENABLED: bool = True
+  618:     PROTECTIVE_WORKING_TYPE: str = "MARK_PRICE"
+  619:     PROTECTIVE_SYNC_MIN_STEP_FRAC: float = 0.001   # 0.1% SL movement → resync
+  623:     PROTECTIVE_SL_USE_LIMIT: bool = True
+  624:     PROTECTIVE_SL_LIMIT_BUFFER_FRAC: float = 0.002   # 0.2% buffer
+  626:     PROTECTIVE_MAX_RETRIES: int = 2
+  631:     LIVE_PRICE_ENABLED: bool = True
+  632:     LIVE_PRICE_RATE_WEIGHT: float = 2.0
+  633:     LIVE_PRICE_FALLBACK_TO_STALE: bool = True
+  681:     TRAIL_ADVANCED_ENABLED: bool = True
+  683:     TRAIL_CHANDELIER_K: float = 0.50
+  684:     TRAIL_ACTIVATE_SIGMA_MULT: float = 0.40
+  685:     TRAIL_RATCHET_LEVELS: Tuple = (
+  696:     TRAIL_MIN_R_FRACTION: float = 1
+  697:     TRAIL_PHYSICS_ENABLED: bool = True
+  698:     TRAIL_ACCEL_SCALE: float = 0.005
+  699:     TRAIL_FRICTION_SCALE: float = 0.15
+  700:     TRAIL_GAUGE_SCALE: float = 0.20
+  701:     TRAIL_PHYSICS_CLAMP: Tuple = (0.7, 1.3)
+  702:     TRAIL_REGIME_ENABLED: bool = True
+  703:     TRAIL_REGIME_LOOKBACK: int = 100
+  704:     TRAIL_REGIME_EXPLOSIVE_MULT: float = 1.1
+  705:     TRAIL_REGIME_TRENDING_MULT: float = 1.0
+  706:     TRAIL_REGIME_RANGING_MULT: float = 0.9
+  707:     TRAIL_LEGACY_FLOOR_ENABLED: bool = True
+  709:     TRAIL_STRUCTURE_ENABLED: bool = True
+  710:     TRAIL_STRUCTURE_LOOKBACK: int = 50
+  711:     TRAIL_STRUCTURE_BUFFER_SIGMA: float = 0.3
+  713:     TRAIL_TIME_DECAY_ENABLED: bool = True
+  714:     TRAIL_TIME_DECAY_BARS: int = 20
+  715:     TRAIL_TIME_DECAY_FACTOR: float = 0.85
+  716:     TRAIL_TIME_DECAY_MIN_MULT: float = 0.5
+  718:     TRAIL_MIN_STEP_FRAC: float = 0.0015
+  719:     TRAIL_UPDATE_MIN_INTERVAL_S: int = 3
+  725:     PO_EXIT_MAX_WAIT_S: int = 12            # was 45 (still used for soft exits)
+  726:     PO_EXIT_URGENT_WAIT_S: int = 4          # for SL/TP/LiqProximity
+  727:     PO_EXIT_URGENT_CROSS_SPREAD: bool = True
+  731:     #   - PO_EXIT_APEX_URGENT → treat Apex/Topo-Div as taker exits
+  733:     #   - PO_EXIT_APEX_MARKET_FALLBACK → market order if marketable
+  735:     PO_EXIT_APEX_URGENT: bool = True
+  736:     PO_EXIT_APEX_MARKET_FALLBACK: bool = True
+  739:     #   - Uses the same entry timeout as live (PO_MAX_WAIT_S seconds)
+  744:     SIMULATE_LIVE_FAITHFULLY: bool = True
+  746:     MP_ENABLED: bool = True
+  747:     MP_WINDOW_S: float = 45.0
+  748:     MP_THETA_WIN: float = 0.22
+  749:     MP_THETA_LOSE: float = 0.22
+  750:     MP_GUARDIAN_LOSE_THETA: float = 0.25
+  751:     MP_CONF_MIN: float = 0.25
+  752:     MP_GUARDIAN_MIN_S: float = 300.0
+  753:     MP_GUARDIAN_MAX_S: float = 360.0
+  754:     MP_GUARDIAN_POLL_S: float = 0.25
+  755:     MP_EARLY_LOSS_R: float = 0.15
+  756:     MP_SCALE_IN_ENABLED: bool = True
+  757:     MP_AMBIGUOUS_INIT_FRAC: float = 0.65
+  758:     MP_WALL_MIN_STRENGTH: float = 1.5
+  759:     MP_WS_USE_PUBLIC_LIVE: bool = False
+  765:     TRAIL_ACTIVATE_AT_R: float = 1.5    # activate at +1R of profit
+  781:     # Close PARTIAL_TP_PCT of the position at +PARTIAL_TP_R, let the
+  783:     PARTIAL_TP_ENABLED: bool = True
+  784:     PARTIAL_TP_R: float = 1.5           # [ABL4a] 3.0 -> 1.5
+  785:     PARTIAL_TP_PCT: float = 0.60         # close 50% at that level
+  786:     TP_MULT: float = 5.0    # كان 2.0 → الآن 1.5 (R:R = 1.5)
+  792:     BREAKEVEN_ENABLED: bool = True
+  793:     BREAKEVEN_AT_R: float = 1.0
+  805:     BREAKEVEN_ESCAPE_ENABLED: bool = False
+  806:     BREAKEVEN_ESCAPE_PRICE_MOVE_R: float = 0.10      # كان 0.30
+  807:     BREAKEVEN_ESCAPE_REQUIRE_EMA_FLIP: bool = True
+  808:     BREAKEVEN_ESCAPE_EMA_LOOKBACK: int = 50
+  809:     BREAKEVEN_ESCAPE_SIGNAL_ENABLED: bool = True     # كان False
+  810:     BREAKEVEN_ESCAPE_SIGNAL_MAX_AGE_BARS: int = 6
+  811:     BREAKEVEN_ESCAPE_SIGNAL_SCORE_MULT: float = 1.15
+  812:     BREAKEVEN_ESCAPE_MIN_PROFIT_R: float = 0.15      # كان 0.0
+  813:     BREAKEVEN_ESCAPE_RESPECT_PARTIAL: bool = False
+  814:     BREAKEVEN_ESCAPE_CANCEL_KAPPA: float = 0.0
+  815:     BREAKEVEN_ESCAPE_CANCEL_CLOSE_ONLY: bool = False
+  816:     BREAKEVEN_ESCAPE_CANCEL_SR_CHECK: bool = False
+  817:     BREAKEVEN_ESCAPE_CANCEL_SR_LOOKBACK: int = 60
+  821:     BREAKEVEN_ESCAPE_MFE_GUARD_R: float = 0.50
+  823:     BREAKEVEN_ESCAPE_CANCEL_USE_HIGH: bool = True
+  825:     BREAKEVEN_ESCAPE_CANCEL_MIN_BOUNCE_SIGMA: float = 1.0
+  832:     # SING_RESONANCE_THETA, SING_JERK_MIN, SING_JERK_LAMBDA,
+  835:     SING_PENDING_WAIT_EMERGING: int = 2     # شموع الانتظار في EMERGING
+  836:     SING_PENDING_WAIT_ACTIVE: int = 1       # شموع الانتظار في ACTIVE
+  849:     LIVE_PARTIAL_WAIT_S = 30.0
+  962:     RESCUE_GAUGE_KAPPA: float = 0.3          # gauge contribution to drift
+  997:     GAUGE_FILTER_ENABLED: bool = True
+  998:     GAUGE_PERCENTILE_BUY: float = 0.60
+  999:     GAUGE_PERCENTILE_SELL: float = 0.95   # [ABL8b] 0.85 -> 0.95
+ 1000:     GAUGE_MIN_SAMPLES: int = 500       # أدنى عينة لحساب percentile
+ 1003:     GAUGE_DISABLE_SELL: bool = True    # Default: BUY-only
+ 1004:     SELL_ONLY: bool = False
+ 1008:     # عند SELL_ENABLED=False، هذا كله غير مفعّل.
+ 1010:     SELL_ENABLED: bool = False              # master switch
+ 1011:     SELL_MIN_SCORE: int = 3                 # independent from BUY
+ 1012:     SELL_MIN_ZDEV: float = 1.5              # independent from BUY
+ 1013:     SELL_GAUGE_PCT: float = 0.95            # current default
+ 1014:     SELL_REQUIRE_EMA_DOWN: bool = False     # trend-aligned SELL
+ 1015:     SELL_MAJOR_ONLY: bool = False           # only BTC/ETH/SOL/BNB
+ 1016:     SELL_MIN_ATR_FRAC: float = 0.0          # 0 = no gate
+ 1017:     SELL_MAJOR_PAIRS: Tuple = ("BTC/USDT", "ETH/USDT",
+ 1028:     LIVE_PARALLEL_RETRAIN: bool = True
+ 1029:     LIVE_PARALLEL_WORKERS: int = 4
+ 1070:     REV_PARITY_NO_SOFTCAP: bool = True        # live uses flat MAX_CONCURRENT_ASSETS like the backtest
+ 1088:     LIVE_FETCH_MAX_BARS: int = 1000           # catch-up fetch size after missed bars
+ 1089:     LIVE_GAP_HEAL_ENABLED: bool = True
+ 1090:     LIVE_GAP_LOOKBACK_BARS: int = 600
+ 1091:     LIVE_GAP_HEAL_PER_CYCLE: int = 5
+ 1092:     LIVE_KEEPALIVE_S: float = 5.0             # watcher monitoring cadence during retrain
+ 1109:     REV_ROE_MAX_SYMBOLS: int = 0              # symbols that may rest/hold provisional exposure (0 = MAX_CONCURRENT_ASSETS)
+
+=== [4] place_pending_entry ===
+15094: def place_pending_entry(exchange, sym: str, side: str, qty: float,
+15095:                         sig, timeout_s: float, leverage: int,
+15096:                         ad=None,
+15097:                         explicit_target: Optional[float] = None
+15098:                         ) -> Optional[Dict]:
+15099:     """
+15100:     Place a single Post-Only order and register it as pending (non-blocking).
+15101:     Returns the pending record or None on failure.
+15102:     """
+15103:     # ══ [SING-TIMING] حساب حالة الرنين مرة واحدة، واستخدامها في
+15104:     # كل من Layer 1 (timeout) و Layer 2 (marketable). ══
+15105:     _sing_state = "DORMANT"
+15106:     _sing_rho = 0.0
+15107:     _sing_timeout_reason = "default"
+15108:     try:
+15109:         if (getattr(CFG, 'SING_TIMING_ENABLED', False)
+15110:                 and ad is not None):
+15111:             _sing_state, _sing_rho = _resonance_state_for_direction(
+15112:                 ad, int(sig.feat_idx), sig.action, CFG
+15113:             )
+15114:     except Exception as _e:
+15115:         log.debug(f"[Sing-Timing] pre-compute state failed: {_e}")
+15116: 
+15117:     # ══ [SING-TIMING Layer 3A] Funding Guard ══
+15118:     # الغرض: تجنّب الدخول في نافذة N دقيقة قبل موعد التمويل.
+15119:     # السبب: الدخول قبل التمويل يعني دفع ~0.01% فوراً (لأن أول
+15120:     # دورة تمويل تحسب على أي مركز مفتوح عند اللحظة).
+15121:     # هذا يوفر على المدى الطويل ما يعادل ~5-10% من الرسوم.
+15122:     if (getattr(CFG, 'SING_FUNDING_GUARD_ENABLED', False)
+15123:             and _sing_state not in ("DECAYING", "INVALID")):
+15124:         try:
+15125:             _min_to_funding = _minutes_to_next_funding_utc(CFG)
+15126:             _window = int(getattr(
+15127:                 CFG, 'SING_FUNDING_GUARD_MINUTES', 30
+15128:             ))
+15129:             if 0 <= _min_to_funding <= _window:
+15130:                 log.info(
+15131:                     f"[Sing-Timing-L3A] {sym} {sig.action} "
+15132:                     f"rejected: funding in {_min_to_funding} min "
+15133:                     f"(≤ {_window})"
+15134:                 )
+15135:                 return None
+15136:         except Exception as _e:
+15137:             log.debug(f"[Sing-Timing-L3A] funding guard failed: {_e}")
+15138: 
+15139:     # ══ إذا كانت الحالة DECAYING، لا نضع أي أمر إطلاقاً ══
+15140:     if _sing_state == "DECAYING":
+15141:         log.info(
+15142:             f"[Sing-Timing] {sym} {sig.action} DECAYING "
+15143:             f"(rho={_sing_rho:+.3f}) — refusing pending order at source"
+15144:         )
+15145:         return None
+15146: 
+15147:     # ══ [RateLimit] skip if soft cap reached ══
+15148:     if not _rate_can_place():
+15149:         _RATE_TRACKER['rejected_count'] += 1
+15150:         log.debug(f"[RateLimit] {sym} placement skipped — usage high")
+15151:         return None
+15152: 
+15153:     # ═══ [B2] Snap qty to exchange precision ═══
+15154:     try:
+15155:         qty = float(_snap_qty(exchange, sym, qty))
+15156:         if qty <= 0:
+15157:             log.warning(f"[Pending] {sym} qty after precision = 0 — skip")
+15158:             return None
+15159:     except Exception:
+15160:         pass
+15161: 
+15162:     # ══ [OFFSET-DELEGATION] ══
+15163:     # The offset is computed INSIDE _compute_entry_target (unified
+15164:     # source of truth). We must NOT recompute it here — doing so was
+15165:     # dead code that only produced a misleading log line.
+15166:     #
+15167:     # We still need `pen` for the emergency fallback path below, when
+15168:     # _compute_entry_target raises.
+15169:     pen = float(CFG.PO_PENETRATION_BPS) * 1e-4
+15170: 
+15171:     # احسب ADV و σ_bar مرة واحدة
+15172:     _adv_for_off = 1e8
+15173:     try:
+15174:         if ad is not None and hasattr(ad, 'adv_usd'):
+15175:             _ci_a = int(getattr(sig, 'close_idx', -1))
+15176:             if 0 <= _ci_a < len(ad.adv_usd):
+15177:                 _adv_for_off = float(ad.adv_usd[_ci_a])
+15178:     except Exception:
+15179:         pass
+15180: 
+15181:     _sig_for_off = 0.01
+15182:     try:
+15183:         _fi_o = int(getattr(sig, 'feat_idx', -1))
+15184:         if ad is not None and 0 <= _fi_o < len(ad.E_therm):
+15185:             _s = float(ad.E_therm[_fi_o])
+15186:             if np.isfinite(_s) and _s > 1e-6:
+15187:                 _sig_for_off = _s
+15188:     except Exception:
+15189:         pass
+15190: 
+15191:     _dyn_offset = _watch_compute_entry_offset(
+15192:         tunnel_p=float(sig.price),
+15193:         sigma_bar=_sig_for_off,
+15194:         adv_usd=_adv_for_off,
+15195:         exchange=exchange,
+15196:         symbol=sym,
+15197:         qty=qty,
+15198:     )
+15199: 
+15200:     # ══ [UNIFIED-ENTRY] Target via _compute_entry_target ══
+15201:     # Same function used by the backtest -> no divergence.
+15202:     if explicit_target is not None and explicit_target > 0:
+15203:         # Watch mode passes the price ready-made
+15204:         target = float(explicit_target)
+15205:     else:
+15206:         try:
+15207:             target = _compute_entry_target(sig, ad, side,
+15208:                                             exchange=exchange,
+15209:                                             qty=float(qty))
+15210:         except Exception as e:
+15211:             log.warning(
+15212:                 f"[Pending] {sym} unified target computation failed: "
+15213:                 f"{e} — falling back to sig.price ± fixed pen"
+15214:             )
+15215:             _fallback_pen = max(pen, 1e-5)
+15216:             target = (float(sig.price) * (1.0 - _fallback_pen)
+15217:                       if side == 'buy'
+15218:                       else float(sig.price) * (1.0 + _fallback_pen))
+15219: 
+15220:         # Sanity gate: live-only (backtest has no live mid).
+15221:         # Applies in --no-fixed-price mode only.
+15222:         if not getattr(CFG, 'PO_FIXED_PRICE', True):
+15223:             try:
+15224:                 ob = exchange.fetch_order_book(sym, limit=5)
+15225:                 _mid = (float(ob['bids'][0][0])
+15226:                         + float(ob['asks'][0][0])) / 2.0
+15227:                 if _mid > 0:
+15228:                     _gap_bps = abs(target - _mid) / _mid * 1e4
+15229:                     _max_gap = float(
+15230:                         getattr(CFG, 'PO_MAX_DRIFT_BPS', 5.0)
+15231:                     ) * 4.0
+15232:                     if _gap_bps > _max_gap:
+15233:                         log.info(
+15234:                             f"[Pending] {sym} target {target:.6f} "
+15235:                             f"is {_gap_bps:.1f}bps from mid "
+15236:                             f"(> {_max_gap:.1f}) — skip"
+15237:                         )
+15238:                         return None
+15239:             except Exception:
+15240:                 pass
+15241: 
+15242:     # ══ Log القرار ══
+15243:     log.debug(f"[Pending] {sym} base={'tunnel' if explicit_target is None else 'watch'} "
+15244:               f"offset={_dyn_offset:.6f} ({_dyn_offset/max(float(sig.price),1e-12)*1e4:.2f}bps) "
+15245:               f"target={target:.6f}")
+15246: 
+15247:     # ══ [SING-TIMING Layer 2] القرار: GTX أم Marketable ══
+15248:     # المنطق:
+15249:     #   - إذا SING_TIMING_ENABLED=False → GTX عادي (لا شيء يتغير).
+15250:     #   - إذا SING_TIMING_ENABLED=True و SING_ACTIVE_MARKETABLE=False
+15251:     #     → GTX عادي (Layer 1 فقط يعمل).
+15252:     #   - إذا SING_TIMING_ENABLED=True و SING_ACTIVE_MARKETABLE=True
+15253:     #     و _sing_state == "ACTIVE" → Marketable Limit.
+15254:     #   - غير ذلك → GTX عادي.
+15255:     _exec_mode = "gtx"
+15256:     _marketable_px = None
+15257: 
+15258:     if (getattr(CFG, 'SING_TIMING_ENABLED', False)
+15259:             and getattr(CFG, 'SING_ACTIVE_MARKETABLE', False)
+15260:             and _sing_state == "ACTIVE"):
+15261:         try:
+15262:             ob = exchange.fetch_order_book(sym, limit=5)
+15263:             _best_bid = float(ob['bids'][0][0])
+15264:             _best_ask = float(ob['asks'][0][0])
+15265:             _mid = (_best_bid + _best_ask) / 2.0
+15266:             _pen_bps = float(getattr(
+15267:                 CFG, 'SING_ACTIVE_PENETRATION_BPS', 3.0
+15268:             ))
+15269:             _pen_frac = _pen_bps * 1e-4
+15270: 
+15271:             # BUY يقتحم ask صعوداً، SELL يقتحم bid هبوطاً
+15272:             if side == 'buy':
+15273:                 _marketable_px = _best_ask * (1.0 + _pen_frac)
+15274:             else:
+15275:                 _marketable_px = _best_bid * (1.0 - _pen_frac)
+15276: 
+15277:             # فحص الانزلاق: كم يبعد الـ marketable عن sig.price؟
+15278:             _slip_bps = (abs(_marketable_px - sig.price)
+15279:                           / max(sig.price, 1e-12) * 1e4)
+15280:             _max_slip = float(getattr(
+15281:                 CFG, 'SING_ACTIVE_MAX_SLIP_BPS', 15.0
+15282:             ))
+15283: 
+15284:             if _slip_bps > _max_slip:
+15285:                 log.info(
+15286:                     f"[Sing-Timing-L2] {sym} {sig.action} ACTIVE "
+15287:                     f"but slip {_slip_bps:.1f}bps > {_max_slip:.1f}bps "
+15288:                     f"— fallback to GTX"
+15289:                 )
+15290:             else:
+15291:                 o = exchange.create_order(
+15292:                     sym, 'limit', side, qty, _marketable_px,
+15293:                     params={}  # بدون GTX → يقطع السبريد كـ taker
+15294:                 )
+15295:                 _exec_mode = "marketable"
+15296:                 target = _marketable_px
+15297:                 log.info(
+15298:                     f"[Sing-Timing-L2] {sym} {sig.action} ACTIVE "
+15299:                     f"(rho={_sing_rho:+.3f}) → marketable @ "
+15300:                     f"{_marketable_px:.6f} (slip={_slip_bps:.1f}bps, "
+15301:                     f"mid={_mid:.6f})"
+15302:                 )
+15303:         except Exception as _e:
+
+=== [5] _sweep_pending_once & _lv_sweep_pending_once ===
+14244: def _sweep_pending_once(exchange, sym: str) -> Optional[Dict]:
+14245:     """
+14246:     Fetch status of a single pending order and update delta fields.
+14247:     Returns the record with possibly-updated 'status', 'filled', 'avg_price'.
+14248:     """
+14249:     rec = _PENDING_ORDERS.get(sym)
+14250:     if rec is None:
+14251:         return None
+14252:     oid = rec.get('order_id')
+14253:     if not oid:
+14254:         return rec
+14255:     try:
+14256:         st = exchange.fetch_order(oid, sym)
+14257:     except Exception as e:
+14258:         log.debug(f"[Pending] fetch_order {sym} failed: {e}")
+14259:         return rec
+14260:     status = st.get('status', 'unknown')
+14261:     fq = float(st.get('filled') or 0.0)
+14262:     fp = float(st.get('average') or st.get('price') or rec.get('price') or 0.0)
+14263:     rec['status'] = status
+14264:     rec['filled'] = fq
+14265:     rec['avg_price'] = fp
+14266:     rec['updated_ts'] = time.time()
+14267:     return rec
+14268: 
+14269: 
+----------------------------------------
+17448: def _lv_sweep_pending_once(exchange, sym):
+17449:     rec = _lv_orig_sweep_pending_once(exchange, sym)
+17450:     if rec is None:
+17451:         return rec
+17452:     try:
+17453:         filled = float(rec.get('filled') or 0.0)
+17454:         qty = float(rec.get('qty') or 0.0)
+17455:         st = str(rec.get('status'))
+17456:         # A GTX entry that is PARTIALLY filled while still resting = a real, UNPROTECTED position.
+17457:         # The backtest only knows "filled / not filled"; give the rest LIVE_PARTIAL_WAIT_S to complete,
+17458:         # then cancel the remainder and accept what we hold (promotion places SL/TP).
+17459:         if filled > 0.0 and st in ('open', 'new', 'partially_filled') and qty > 0 and filled < qty * 0.999:
+17460:             ts = rec.setdefault('_partial_seen_ts', time.time())
+17461:             if time.time() - float(ts) >= float(_lv_cfg('LIVE_PARTIAL_WAIT_S', 20.0)):
+17462:                 log.warning(f"[Pending] {sym} partially filled {filled}/{qty} for "
+17463:                             f"{time.time() - float(ts):.0f}s — cancelling remainder, keeping the fill")
+17464:                 try:
+17465:                     if rec.get('order_id'):
+17466:                         exchange.cancel_order(rec['order_id'], sym)
+17467:                 except Exception:
+17468:                     pass
+17469:                 rec = _lv_orig_sweep_pending_once(exchange, sym) or rec
+17470:                 filled = float(rec.get('filled') or 0.0)
+17471:                 st = str(rec.get('status'))
+17472:         # canceled/expired/rejected WITH fills = filled position (old code dropped it → orphan)
+17473:         if st in ('canceled', 'expired', 'rejected') and filled > 0.0:
+17474:             log.warning(f"[Pending] {sym} status={st} but filled={filled} → treating as CLOSED (promote)")
+17475:             rec['status'] = 'closed'
+17476:             st = 'closed'
+17477:         # partially-filled terminal order: always promote the held part (no "re-place remainder" while
+17478:         # an unprotected position exists)
+17479:         if st == 'closed' and qty > 0 and 0.0 < filled < qty * 0.98:
+17480:             rec['signal_ref'] = None
+17481:     except Exception as e:
+17482:         log.debug(f"[LV] sweep wrapper failed: {e}")
+17483:     return rec
+17484: 
+17485: 
+17486: _sweep_pending_once = _lv_sweep_pending_once
+17487: 
+17488: 
+
+=== [6] _lv_promote_pending_to_position ===
+17580: def _lv_promote_pending_to_position(exchange, sym, rec, open_pos_live) -> bool:
+17581:     ok = _lv_orig_promote_pending(exchange, sym, rec, open_pos_live)
+17582:     if ok and sym in open_pos_live:
+17583:         p = open_pos_live[sym]
+17584:         if rec.get('close_idx'):
+17585:             p['_entry_ci'] = int(rec['close_idx'])
+17586:         _lv_finalize_position(exchange, sym, p, rec.get('ad_ref'))
+17587:         try:
+17588:             p['_mfal_x'] = rec.get('sig_mfal_x')
+17589:             p['_mfal_p_act'] = float(rec.get('sig_mfal_p_act', 0.0))
+17590:         except Exception:
+17591:             pass
+17592:         _mp_plan = rec.get('mp_plan')
+17593:         if _mp_plan is not None and getattr(CFG, 'MP_ENABLED', True):
+17594:             p['_mp_guardian_armed'] = True
+17595:             _sf = f"live_state_{CFG.mode}.json"
+17596:             _mp_spawn_guardian(exchange, sym, p, _sf, open_pos_live, _mp_plan)
+17597:     return ok
+17598: 
+17599: 
+17600: _promote_pending_to_position = _lv_promote_pending_to_position
+17601: 
+17602: 
+
+=== [7] _is_tp_protective & _sync_protective_orders & _lv_ensure_protection ===
+11229: def _is_tp_protective(o: Dict) -> bool:
+11230:     """
+11231:     [FIXED] True if the protective order is a TAKE_PROFIT (vs SL).
+11232:     Checks unified trigger fields and raw Binance info fields
+11233:     (orderType / type / origType) before falling back to unified type.
+11234:     """
+11235:     try:
+11236:         if o.get('takeProfitPrice'):
+11237:             return True
+11238:         if o.get('stopLossPrice'):
+11239:             return False
+11240:         info = o.get('info') or {}
+11241:         raw_t = str(
+11242:             info.get('orderType')
+11243:             or info.get('type')
+11244:             or info.get('origType')
+11245:             or ''
+11246:         ).lower()
+11247:         if 'take_profit' in raw_t:
+11248:             return True
+11249:         if 'stop_market' in raw_t or raw_t == 'stop':
+11250:             return False
+11251:         # Fallback to unified type
+11252:         t = str(o.get('type') or '').lower()
+11253:         return 'take_profit' in t
+11254:     except Exception:
+11255:         return False
+11256: 
+11257: 
+----------------------------------------
+11671: def _sync_protective_orders(exchange, sym: str, pos: Dict) -> bool:
+11672:     """
+11673:     Called from trailing when SL changes. Re-places both orders.
+11674:     Returns True if SL/TP now match pos.
+11675:     """
+11676:     if not getattr(CFG, 'PROTECTIVE_ORDERS_ENABLED', True):
+11677:         return False
+11678:     try:
+11679:         old_sl = pos.get('_prot_last_sl')
+11680:         old_tp = pos.get('_prot_last_tp')
+11681:         new_sl = float(pos.get('sl') or 0)
+11682:         new_tp = float(pos.get('tp1') or 0)
+11683:         if old_sl is None or old_tp is None:
+11684:             # Never placed before — place now
+11685:             ok = _place_protective_orders(exchange, sym, pos)
+11686:             if ok:
+11687:                 pos['_prot_last_sl'] = new_sl
+11688:                 pos['_prot_last_tp'] = new_tp
+11689:             return ok
+11690: 
+11691:         # Resync if EITHER SL or TP moved meaningfully (needed by BEEsc & OppTP)
+11692:         step = float(getattr(CFG, 'PROTECTIVE_SYNC_MIN_STEP_FRAC', 0.001))
+11693:         _sl_unchanged = (
+11694:             new_sl > 0 and old_sl > 0
+11695:             and abs(new_sl - old_sl) / max(old_sl, 1e-12) < step
+11696:         )
+11697:         _tp_unchanged = (
+11698:             new_tp > 0 and old_tp > 0
+11699:             and abs(new_tp - old_tp) / max(old_tp, 1e-12) < step
+11700:         )
+11701:         if _sl_unchanged and _tp_unchanged:
+11702:             return True
+11703:         ok = _place_protective_orders(exchange, sym, pos)
+11704:         if ok:
+11705:             pos['_prot_last_sl'] = new_sl
+11706:             pos['_prot_last_tp'] = new_tp
+11707:         return ok
+11708:     except Exception as e:
+11709:         log.warning(f"[Prot] {sym} sync fatal: {e}")
+11710:         return False
+----------------------------------------
+16192: def _lv_ensure_protection(exchange, sym, pos, now) -> None:
+16193:     # (re)place broker-side SL/TP whenever they are missing, stale vs pos['sl'],
+16194:     # or (every 5 min) not found on the exchange
+16195:     if not getattr(CFG, 'PROTECTIVE_ORDERS_ENABLED', True):
+16196:         return
+16197:     last = pos.get('_prot_last_sl')
+16198:     last_tp = pos.get('_prot_last_tp')
+16199:     stale = (
+16200:         (last is None)
+16201:         or (last_tp is None)
+16202:         or abs(float(pos.get('sl') or 0.0) - float(last)) > 1e-9 * max(float(pos.get('sl') or 1.0), 1.0)
+16203:         or abs(float(pos.get('tp1') or 0.0) - float(last_tp)) > 1e-9 * max(float(pos.get('tp1') or 1.0), 1.0)
+16204:     )
+16205:     if ((not stale) and _LV_STATE.get('prot_visible') is not False
+16206:             and now - float(pos.get('_prot_chk_ts', 0.0)) >= float(_lv_cfg('LIVE_PROT_VERIFY_S', 300.0))):
+16207:         pos['_prot_chk_ts'] = now
+16208:         try:
+16209:             _rate_record(2.0)
+16210:             orders = _lv_open_orders_all(exchange, sym)
+16211:             # [CLASSIFIER-FIX] helper-based check (ccxt normalizes type)
+16212:             prot_orders = [o for o in orders if _is_protective_order(o)]
+16213:             has_sl = any(not _is_tp_protective(o) for o in prot_orders)
+16214:             if not has_sl:
+16215:                 log.critical(
+16216:                     f"[Prot] {sym} STOP order NOT FOUND on exchange "
+16217:                     f"-- re-placing"
+16218:                 )
+16219:                 stale = True
+16220:         except Exception as e:
+16221:             log.debug(f"[LV] verify protection {sym} failed: {e}")
+16222:     if not stale:
+16223:         return
+16224:     if now - float(pos.get('_prot_try_ts', 0.0)) < float(_lv_cfg('LIVE_PROT_RETRY_S', 20.0)):
+16225:         return
+16226:     pos['_prot_try_ts'] = now
+16227:     if pos.get('_broker_partial') and not pos.get('_partial_taken'):
+16228:         # the partial leg may already have fired: re-placing it would take a SECOND partial
+16229:         _lv_sync_with_exchange(exchange, sym, pos)
+16230:         pos['_sync_ts'] = now
+16231:     try:
+16232:         ok = _place_protective_orders(exchange, sym, pos)
+16233:     except Exception as e:
+16234:         log.warning(f"[Prot] {sym} re-place error: {e}")
+16235:         ok = False
+16236:     if ok:
+16237:         pos['_prot_last_sl'] = float(pos['sl'])
+16238:         pos['_prot_last_tp'] = float(pos['tp1'])
+16239:         pos['_prot_fail'] = 0
+16240:         if _LV_STATE.get('prot_visible') is None:
+16241:             _lv_calibrate_visibility(exchange, sym)
+16242:     else:
+16243:         pos['_prot_fail'] = int(pos.get('_prot_fail', 0)) + 1
+16244:         if pos['_prot_fail'] >= 3:
+16245:             log.critical(f"[Prot] {sym} UNPROTECTED on exchange after {pos['_prot_fail']} attempts "
+16246:                          f"— bot-side monitor is the only guard")
+
+=== [8] run_live HOOKS (Startup / C1 / BEEsc / Apex / Trailing / Exit / Entry Loop) ===
+
+--- Startup C1 & MicroWS ---
+--- match #1 @ line 20487 ---
+20486:     # [LV02] symbols=None -> full scan: positions on ANY symbol are found, adopted and protected
+20487:     open_pos_live = reconcile_state_machine(exchange, open_pos_live, None)
+20488:     for _pos_init in open_pos_live.values():
+20489:         _pos_init['_needs_restart_c1'] = True
+20490:     _LV_STATE['_post_restart_validated'] = (len(open_pos_live) == 0)
+20491:     log.info(f"  [State] After initial sync: {len(open_pos_live)} positions")
+20492:     try:
+20493:         _lv_startup_order_cleanup(exchange, open_pos_live, None)
+20494:     except Exception as _e:
+20495:         log.warning(f"[Startup-Cleanup] failed: {_e}")
+20496: 
+20497:     # ══ [LAYER 7] Ensure every restored position has fresh protective orders ══
+20498:     # [DUPLICATE-FIX] defer if pending exists — لأن الترقية ستضعها
+20499:     # بشكل صحيح، ووضعها الآن يسبب تكراراً على البورصة.
+20500:     if getattr(CFG, 'PROTECTIVE_ORDERS_ENABLED', True):
+20501:         _prot_ok = 0
+20502:         _prot_fail = 0
+--- match #2 @ line 22550 ---
+22549:                 try:
+22550:                     open_pos_live = reconcile_state_machine(
+22551:                         exchange, open_pos_live, None
+22552:                     )
+22553:                 except Exception as _e:
+22554:                     log.warning(f"[Reconcile] state machine failed: {_e}")
+22555:                 run_live._last_reconcile = time.time()
+22556: 
+22557:             # ══ [LAYER 5] Warn if LiqProximity triggers too often ══
+22558:             _warn_at = int(getattr(CFG, 'LIQ_EMERGENCY_WARN_AT', 5))
+22559:             _trig = _LIQ_EMERGENCY_STATS['triggers']
+22560:             if (_trig >= _warn_at
+22561:                     and time.time() - _LIQ_EMERGENCY_STATS['last_warned_at']
+22562:                         > 600):
+22563:                 log.warning(
+22564:                     f"[Liq5] WARNING: {_trig} emergency LiqProximity exits "
+22565:                     f"triggered this session. Leverage on some assets may be "
+
+--- Start MicroWS ---
+--- match #1 @ line 17040 ---
+17037:         backoff = min(20.0, backoff * 1.7)
+17038: 
+17039: 
+17040: def _mp_ws_start(exchange, symbols: List[str], cfg) -> None:
+17041:     if not getattr(cfg, "MP_ENABLED", True):
+17042:         return
+17043:     _mp_update_symbol_maps(exchange, symbols)
+17044:     if not _WS_LIB_OK:
+17045:         log.warning("[MicroPhys] `websocket-client` not installed — using REST depth/trades fallback")
+17046:         return
+17047:     if _MP_WS_STATE.get("started"):
+--- match #2 @ line 20593 ---
+20590:         return
+20591: 
+20592: 
+20593:     _mp_ws_start(exchange, top_syms, cfg)
+20594:     log.info("🚀 تم بناء الذاكرة التاريخية. بدء حلقة التداول اللحظي...")
+20595: 
+20596:     loop_iter = 0
+20597:     while True:
+20598:         try:
+20599:             t0 = time.time()
+20600:             # ══ [REV-FIX v2] hourly time sync / 6-hourly markets reload ══
+
+--- FIX-C1/C3 Block ---
+--- match #1 @ line 20943 ---
+20942:             _LV_ASSETS.update(assets)
+20943:             # [FIX-C1/C3] Post-restart validation (ONLY for startup-restored positions)
+20944:             for _sym_v, _pos_v in list(open_pos_live.items()):
+20945:                 if not _pos_v.get('_needs_restart_c1', False):
+20946:                     continue
+20947:                 _ad_v = assets.get(_sym_v)
+20948:                 if _ad_v is None:
+20949:                     continue
+20950:                 _pos_v.pop('_needs_restart_c1', None)
+20951:                 try:
+20952:                     _ts_v = float(_pos_v.get('entry_ts', 0) or 0)
+20953:                     _entry_v = float(_pos_v.get('entry', 0) or 0)
+20954:                     if _ts_v <= 0 or _entry_v <= 0:
+20955:                         continue
+20956:                     _tidx_v = pd.DatetimeIndex(_ad_v.timestamps)
+20957:                     _t_entry_v = pd.Timestamp(_ts_v, unit='s', tz='UTC')
+20958:                     if _tidx_v.tz is None:
+20959:                         _t_entry_v = _t_entry_v.tz_localize(None)
+20960:                     _post_ci = int(_tidx_v.searchsorted(_t_entry_v, side='right'))
+20961:                     _ci_old = int(_pos_v.get('_entry_ci', -1))
+20962:                     _entry_bar_ci = max(0, min(_post_ci - 1, len(_ad_v.closes) - 1))
+20963:                     if _ci_old < 0 or _ci_old >= len(_ad_v.closes):
+20964:                         _pos_v['_entry_ci'] = _entry_bar_ci
+20965:                         log.warning(f"[FIX-C3] {_sym_v} _entry_ci {_ci_old} -> {_entry_bar_ci}")
+20966:                     if _post_ci < len(_ad_v.closes):
+20967:                         _action_v = str(_pos_v.get('action', 'BUY'))
+20968:                         _hi_r = float(np.max(_ad_v.highs[_post_ci:]))
+20969:                         _lo_r = float(np.min(_ad_v.lows[_post_ci:]))
+20970:                         if _action_v == 'BUY':
+20971:                             _old_pk = float(_pos_v.get('peak_price') or _entry_v)
+20972:                             _new_pk = max(_old_pk, _hi_r)
+20973:                             if _new_pk > _old_pk:
+20974:                                 log.info(f"[FIX-C1] {_sym_v} peak {_old_pk:.6f} -> {_new_pk:.6f}")
+20975:                                 _pos_v['peak_price'] = _new_pk
+20976:                             _pos_v['_hi'] = max(float(_pos_v.get('_hi') or _entry_v), _hi_r)
+20977:                             _pos_v['_lo'] = min(float(_pos_v.get('_lo') or _entry_v), _lo_r)
+20978:                         else:
+20979:                             _old_pk = float(_pos_v.get('peak_price') or _entry_v)
+20980:                             _new_pk = min(_old_pk, _lo_r)
+20981:                             if _new_pk < _old_pk:
+20982:                                 log.info(f"[FIX-C1] {_sym_v} peak {_old_pk:.6f} -> {_new_pk:.6f}")
+20983:                                 _pos_v['peak_price'] = _new_pk
+20984:                             _pos_v['_lo'] = min(float(_pos_v.get('_lo') or _entry_v), _lo_r)
+20985:                             _pos_v['_hi'] = max(float(_pos_v.get('_hi') or _entry_v), _hi_r)
+20986:                 except Exception as _e_v:
+20987:                     log.debug(f"[FIX-C1] {_sym_v} reconstruct failed: {_e_v}")
+20988:             # 1. مراقبة وإغلاق المراكز الحية
+
+--- LivePrice + BEEsc Price ---
+--- match #1 @ line 21049 ---
+21031:                     except Exception:
+21032:                         price = None
+21033: 
+21034:                 if price is None or price <= 0:
+21035:                     log.debug(f"[LivePrice] {sym} no price source — skip")
+21036:                     continue
+21037: 
+21038:                 # fi is only needed for physics-based checks
+21039:                 # [APEX-PARITY] Use last CLOSED bar, not the forming bar.
+21040:                 # Backtest uses ad.closes[cidx] (a closed bar), so live
+21041:                 # must match. len(ad.score)-1 = forming bar; -2 = last closed.
+21042:                 fi = (len(ad.score) - 2) if ad is not None else -1
+21043:                 entry_ts = pos.get('entry_ts', 0)      # [LV05/N2] always defined before use
+21044:                 if _lv_manage_position(exchange, sym, pos, price, ad, state_file,
+21045:                                        open_pos_live, last_exit_time) == 'closed':
+21046:                     continue
+21047: 
+21048:                 # Helper: closed bar opened strictly after position entry_ts
+21049:                 _bar_post_entry = False
+21050:                 if ad is not None and entry_ts > 0 and 0 <= (len(ad.closes) - 2) < len(ad.timestamps):
+21051:                     try:
+21052:                         _bts = pd.Timestamp(ad.timestamps[len(ad.closes) - 2])
+21053:                         if _bts.tz is None:
+21054:                             _bts = _bts.tz_localize('UTC')
+21055:                         _bar_post_entry = (float(_bts.timestamp()) > float(entry_ts))
+21056:                     except Exception:
+21057:                         _bar_post_entry = False
+21058: 
+21059:                 # ══ [BREAKEVEN ESCAPE — Price Trigger — Live] ══
+21060:                 _be_live_in_loss = (
+21061:                     (pos['action'] == 'BUY' and float(price) < float(pos['entry']))
+21062:                     or (pos['action'] == 'SELL' and float(price) > float(pos['entry']))
+21063:                 )
+21064:                 if (getattr(CFG, 'BREAKEVEN_ESCAPE_ENABLED', False)
+21065:                         and _bar_post_entry
+21066:                         and _be_live_in_loss
+21067:                         and not pos.get('_be_esc_done', False)
+21068:                         and not pos.get('_signal_sl_above_beesc', False)
+21069:                         and float(pos.get('sl_dist_initial', 0)) > 0):
+21070:                     _sl_d0_be = float(pos['sl_dist_initial'])
+21071:                     _ci_now_be = max(0, len(ad.closes) - 2)
+21072:                     _be_price = float(ad.closes[_ci_now_be])
+21073:                     _be_trig, _be_rsn = _should_breakeven_escape(
+21074:                         ad, _ci_now_be, _be_price,
+21075:                         pos['action'], float(pos['entry']),
+21076:                         _sl_d0_be, sig_opp=None,
+21077:                         pos=pos,
+21078:                     )
+21079:                     if _be_trig:
+21080:                         _tp_new_be = _apply_breakeven_escape(
+21081:                             pos['action'], float(pos['entry']), _sl_d0_be,
+21082:                             float(pos['tp1']),
+21083:                             bool(pos.get('_partial_taken', False))
+21084:                         )
+21085:                         if _tp_new_be is not None:
+21086:                             _old_tp_be = float(pos['tp1'])
+21087:                             pos['tp1'] = _tp_new_be
+21088:                             pos['_be_esc_done'] = True
+21089:                             pos['_be_orig_tp1'] = _old_tp_be
+21090:                             if pos['action'] == "BUY":
+21091:                                 pos['_be_low'] = float(price)
+21092:                             else:
+21093:                                 pos['_be_high'] = float(price)
+--- match #2 @ line 21057 ---
+21039:                 # [APEX-PARITY] Use last CLOSED bar, not the forming bar.
+21040:                 # Backtest uses ad.closes[cidx] (a closed bar), so live
+21041:                 # must match. len(ad.score)-1 = forming bar; -2 = last closed.
+21042:                 fi = (len(ad.score) - 2) if ad is not None else -1
+21043:                 entry_ts = pos.get('entry_ts', 0)      # [LV05/N2] always defined before use
+21044:                 if _lv_manage_position(exchange, sym, pos, price, ad, state_file,
+21045:                                        open_pos_live, last_exit_time) == 'closed':
+21046:                     continue
+21047: 
+21048:                 # Helper: closed bar opened strictly after position entry_ts
+21049:                 _bar_post_entry = False
+21050:                 if ad is not None and entry_ts > 0 and 0 <= (len(ad.closes) - 2) < len(ad.timestamps):
+21051:                     try:
+21052:                         _bts = pd.Timestamp(ad.timestamps[len(ad.closes) - 2])
+21053:                         if _bts.tz is None:
+21054:                             _bts = _bts.tz_localize('UTC')
+21055:                         _bar_post_entry = (float(_bts.timestamp()) > float(entry_ts))
+21056:                     except Exception:
+21057:                         _bar_post_entry = False
+21058: 
+21059:                 # ══ [BREAKEVEN ESCAPE — Price Trigger — Live] ══
+21060:                 _be_live_in_loss = (
+21061:                     (pos['action'] == 'BUY' and float(price) < float(pos['entry']))
+21062:                     or (pos['action'] == 'SELL' and float(price) > float(pos['entry']))
+21063:                 )
+21064:                 if (getattr(CFG, 'BREAKEVEN_ESCAPE_ENABLED', False)
+21065:                         and _bar_post_entry
+21066:                         and _be_live_in_loss
+21067:                         and not pos.get('_be_esc_done', False)
+21068:                         and not pos.get('_signal_sl_above_beesc', False)
+21069:                         and float(pos.get('sl_dist_initial', 0)) > 0):
+21070:                     _sl_d0_be = float(pos['sl_dist_initial'])
+21071:                     _ci_now_be = max(0, len(ad.closes) - 2)
+21072:                     _be_price = float(ad.closes[_ci_now_be])
+21073:                     _be_trig, _be_rsn = _should_breakeven_escape(
+21074:                         ad, _ci_now_be, _be_price,
+21075:                         pos['action'], float(pos['entry']),
+21076:                         _sl_d0_be, sig_opp=None,
+21077:                         pos=pos,
+21078:                     )
+21079:                     if _be_trig:
+21080:                         _tp_new_be = _apply_breakeven_escape(
+21081:                             pos['action'], float(pos['entry']), _sl_d0_be,
+21082:                             float(pos['tp1']),
+21083:                             bool(pos.get('_partial_taken', False))
+21084:                         )
+21085:                         if _tp_new_be is not None:
+21086:                             _old_tp_be = float(pos['tp1'])
+21087:                             pos['tp1'] = _tp_new_be
+21088:                             pos['_be_esc_done'] = True
+21089:                             pos['_be_orig_tp1'] = _old_tp_be
+21090:                             if pos['action'] == "BUY":
+21091:                                 pos['_be_low'] = float(price)
+21092:                             else:
+21093:                                 pos['_be_high'] = float(price)
+21094:                             log.info(
+21095:                                 f"[BEEsc-LV] {sym} {pos['action']} "
+21096:                                 f"TP {_old_tp_be:.6f} → {_tp_new_be:.6f} "
+21097:                                 f"({_be_rsn})"
+21098:                             )
+21099:                             try:
+21100:                                 if getattr(CFG, 'PROTECTIVE_ORDERS_ENABLED', True):
+21101:                                     _sync_protective_orders(exchange, sym, pos)
+
+--- Apex & Topo-Div ---
+--- match #1 @ line 7822 ---
+ 7821: 
+ 7822:         # ── Physics-based exits (close-only, per main bar) ──
+ 7823:         is_apex, apex_rsn = False, ""
+ 7824:         if getattr(CFG, 'APEX_ENABLED', True):
+ 7825:             is_apex, apex_rsn = check_thermodynamic_apex(
+ 7826:                 sig.action, pos.entry_px, p, ad, fi
+ 7827:             )
+ 7828:         if is_apex:
+ 7829:             pos.trail_sl = trail_sl; pos.current_ci = cidx
+ 7830:             return p, apex_rsn, cidx
+ 7831: 
+ 7832: 
+ 7833:         # ══ [RESCUE EXIT — Backtest] ══
+ 7834:         if getattr(CFG, 'RESCUE_EXIT_ENABLED', False):
+ 7835:             try:
+ 7836:                 _bars_held = cidx - pos.entry_ci
+ 7837:                 _be_done = bool(getattr(pos, '_be_esc_done', False))
+ 7838:                 _rescue_exit, _rescue_rsn, _rescue_info = _rescue_check(
+ 7839:                     {'entry': float(pos.entry_px),
+ 7840:                      'sl': float(trail_sl),
+ 7841:                      'action': str(sig.action),
+ 7842:                      'tp1': float(sig.tp1)},
+ 7843:                     ad, cidx, fi, _bars_held, _be_done, CFG
+ 7844:                 )
+ 7845:                 if getattr(CFG, 'RESCUE_LOG_VERBOSE', False) and _rescue_info:
+--- match #2 @ line 20993 ---
+20992:                 # ══ [MON-FALLBACK] Monitor even if `ad` unavailable ══
+20993:                 # Physics-based exits (Apex, Topo-Div) require `ad`.
+20994:                 # SL/TP/Liq/MaxHold/Trailing work without it (ticker only).
+20995:                 ad = assets.get(sym)
+20996: 
+20997:                 # ══ [LAYER 4] Always prefer live ticker for SL/TP/Liq ══
+20998:                 # ad.closes[-1] is only refreshed when a new bar opens.
+20999:                 # On 15m/1h/4h, it can be stale for many minutes. The ticker
+21000:                 # is fresh every poll. Cost: weight 2 per symbol per cycle.
+21001:                 price = None
+21002:                 _live_src = "none"
+21003:                 if pos.get('_mp_exiting'):
+21004:                     continue
+21005:                 if getattr(CFG, 'LIVE_PRICE_ENABLED', True):
+21006:                     _mp_ctx = _MP_CTXS.get(sym)
+21007:                     if _mp_ctx is not None:
+21008:                         with _mp_ctx["lock"]:
+21009:                             if _mp_ctx["top_bid"] > 0 and _mp_ctx["top_ask"] > 0 and (time.time() - _mp_ctx["top_ts"]) < 5.0:
+21010:                                 price = 0.5 * (_mp_ctx["top_bid"] + _mp_ctx["top_ask"])
+21011:                                 _live_src = "mp_ws"
+21012:                     if price is None:
+21013:                         try:
+21014:                             _tk = exchange.fetch_ticker(sym)
+21015:                             _rate_record(float(getattr(CFG,
+21016:                                 'LIVE_PRICE_RATE_WEIGHT', 2.0)))
+--- match #3 @ line 21220 ---
+21219: 
+21220:                 # ── Physics-based exits (require ad & strictly post-entry closed bar) ──
+21221:                 # [APEX-PARITY] Physics checks use the CLOSED bar's price
+21222:                 # to match the backtest exactly. SL/TP/Liq still use the
+21223:                 # live ticker (price) — only Apex/TopoDiv need parity.
+21224:                 if ad is not None and _bar_post_entry:
+21225:                     _apex_ci = fi + ad.feat_start
+21226:                     _apex_price = (float(ad.closes[_apex_ci])
+21227:                                    if 0 <= _apex_ci < len(ad.closes)
+21228:                                    else float(price))
+21229:                     # Apex
+21230:                     is_apex, apex_rsn = False, ""
+21231:                     if getattr(CFG, 'APEX_ENABLED', True):
+21232:                         is_apex, apex_rsn = check_thermodynamic_apex(
+21233:                             pos['action'], pos['entry'], _apex_price, ad, fi
+21234:                         )
+21235:                     if is_apex:
+21236:                         ex = True; rsn = apex_rsn
+21237: 
+21238:                     # Topo-Div (single check, post-entry bar only)
+21239:                     if not ex and fi > 0:
+21240:                         div_t = (ad.V[fi] - ad.V[fi-1]) / (ad.V[fi-1] + 1e-12)
+21241:                         if div_t > cfg.TOPO_DIV_THRESHOLD and ad.dH[fi] > 0:
+21242:                             ex = True; rsn = f"Topo-Div({div_t:.3f})"
+21243: 
+
+--- Trailing SL ---
+--- match #1 @ line 21282 ---
+21281:                 #   • مطابق تماماً لسلوك الـ backtest
+21282:                 if not ex and getattr(CFG, 'TRAIL_ENABLED', True):
+21283:                     _use_subbars_trail = bool(getattr(
+21284:                         CFG, 'TRAIL_USE_SUBBARS_ONLY', False))
+21285:                     _allow_trail_update = True
+21286:                     _cur_sub_ts_t = 0
+21287:                     if _use_subbars_trail:
+21288:                         _cur_sub_ts_t = int(pos.get('_last_sub_ts', 0))
+21289:                         _last_upd_ts_t = int(
+21290:                             pos.get('_trail_last_update_sub_ts', -1))
+21291:                         if _cur_sub_ts_t == 0 or _cur_sub_ts_t <= _last_upd_ts_t:
+21292:                             _allow_trail_update = False
+21293: 
+21294:                     if _allow_trail_update:
+21295:                         entry_px = float(pos['entry'])
+21296:                         _sl_before = float(pos['sl'])
+21297:                         _td = float(pos.get('trail_dist_frac',
+21298:                                             CFG.TRAIL_DISTANCE))
+21299:                         _sl_dist_init = float(
+21300:                             pos.get('sl_dist_initial', 0) or 0)
+21301:                         _sl_frac_init = (_sl_dist_init / entry_px
+21302:                                          if entry_px > 0 and _sl_dist_init > 0
+21303:                                          else 0.01)
+21304:                         _act_at_r = float(getattr(
+21305:                             CFG, 'TRAIL_ACTIVATE_AT_R', 1.0))
+21306:                         _ta = _sl_frac_init * _act_at_r
+21307: 
+21308:                         if pos['action'] == "BUY":
+21309:                             cur_peak = float(pos.get('peak_price', entry_px))
+21310:                             if _use_subbars_trail:
+21311:                                 _cand_peak = float(
+21312:                                     pos.get('_hi', entry_px) or entry_px)
+21313:                             else:
+21314:                                 _cand_peak = max(
+21315:                                     float(price),
+21316:                                     float(pos.get('_hi', entry_px)),
+21317:                                 )
+21318:                             if _cand_peak > cur_peak:
+21319:                                 pos['peak_price'] = _cand_peak
+21320:                                 cur_peak = _cand_peak
+21321:                             _mfe = (cur_peak - entry_px) / entry_px
+21322:                         else:
+21323:                             cur_peak = float(pos.get('peak_price', entry_px))
+21324:                             if _use_subbars_trail:
+21325:                                 _cand_peak = float(
+21326:                                     pos.get('_lo', entry_px) or entry_px)
+21327:                             else:
+21328:                                 _cand_peak = min(
+21329:                                     float(price),
+21330:                                     float(pos.get('_lo', entry_px) or price),
+21331:                                 )
+21332:                             if _cand_peak < cur_peak or cur_peak == entry_px:
+21333:                                 pos['peak_price'] = _cand_peak
+21334:                                 cur_peak = _cand_peak
+21335:                             _mfe = (entry_px - cur_peak) / entry_px
+21336: 
+21337:                         if _mfe >= _ta:
+21338:                             if pos['action'] == "BUY":
+21339:                                 new_sl = cur_peak * (1.0 - _td)
+21340:                                 if new_sl > pos['sl'] * (1.0 + CFG.TRAIL_MIN_STEP):
+21341:                                     pos['sl'] = new_sl
+21342:                             else:
+21343:                                 new_sl = cur_peak * (1.0 + _td)
+
+--- Exit Fallback ---
+--- match #1 @ line 21608 ---
+21606:                         )
+21607:                         # [APEX-PARITY + SL-SAFETY] Market fallback for Apex/Topo-Div & Emergency SL
+21608:                         _apex_fallback = (
+21609:                             bool(getattr(CFG,
+21610:                                 'PO_EXIT_APEX_MARKET_FALLBACK', True))
+21611:                             and (('Apex' in rsn) or ('Topo-Div' in rsn))
+21612:                         )
+21613:                         _sl_fallback = (
+21614:                             bool(getattr(CFG, 'PO_EXIT_FALLBACK_MARKET', True))
+21615:                             and ('Emergency' in rsn)
+21616:                         )
+21617:                         result = execute_post_only(
+21618:                             exchange, sym, s, pos['qty'],
+21619:                             max_wait_s=_wait,
+21620:                             fallback_market=(_apex_fallback or _sl_fallback),
+21621:                             cross_spread=_cross,
+21622:                             reduce_only=True,
+21623:                         )
+21624: 
+21625:                         if not result['filled_qty'] or result['filled_qty'] <= 0:
+21626:                             log.warning(
+21627:                                 f"⚠️ [Exit] {sym} no fill "
+21628:                                 f"({result['reason']}) — position stays, "
+21629:                                 f"protective orders INTACT on exchange"
+
+--- Always-On BEEsc Sig ---
+--- match #1 @ line 21725 ---
+21724: 
+21725:             # ══ [BREAKEVEN ESCAPE — Always-On Signal Trigger — Live] ══
+21726:             if (getattr(CFG, 'BREAKEVEN_ESCAPE_ENABLED', False)
+21727:                     and getattr(CFG, 'BREAKEVEN_ESCAPE_SIGNAL_ENABLED', True)
+21728:                     and open_pos_live
+21729:                     and 'assets' in dir()
+21730:                     and assets):
+21731:                 try:
+21732:                     _be_opp_sigs = deduplicate_signals(
+21733:                         build_signals(assets, mode=cfg.mode)
+21734:                     )
+21735:                     for _sig_be in _be_opp_sigs:
+21736:                         _be_sym = _sig_be.symbol
+21737:                         if _be_sym not in open_pos_live:
+21738:                             continue
+21739:                         _pos_be = open_pos_live[_be_sym]
+21740:                         if _pos_be.get('action') == _sig_be.action:
+21741:                             continue
+21742:                         if _pos_be.get('_be_esc_done') or _pos_be.get('_signal_sl_above_beesc'):
+21743:                             continue
+21744:                         _sl_d0_be = float(_pos_be.get('sl_dist_initial', 0) or 0)
+21745:                         if _sl_d0_be <= 0:
+21746:                             continue
+21747:                         _ad_be = assets.get(_be_sym)
+21748:                         if _ad_be is None or len(_ad_be.closes) < 2:
+21749:                             continue
+21750:                         _ci_be = len(_ad_be.closes) - 2
+21751:                         _ets_be = float(_pos_be.get('entry_ts', 0) or 0)
+21752:                         try:
+21753:                             _bts_be = pd.Timestamp(_ad_be.timestamps[_ci_be])
+21754:                             if _bts_be.tz is None:
+21755:                                 _bts_be = _bts_be.tz_localize('UTC')
+21756:                             if _ets_be <= 0 or float(_bts_be.timestamp()) <= _ets_be:
+21757:                                 continue
+21758:                         except Exception:
+21759:                             continue
+21760:                         try:
+21761:                             _tk_be = exchange.fetch_ticker(_be_sym)
+21762:                             _live_px_be = float(_tk_be.get('last') or 0)
+21763:                         except Exception:
+21764:                             _live_px_be = 0.0
+21765:                         if _live_px_be > 0:
+21766:                             if ((_pos_be['action'] == 'BUY' and _live_px_be >= float(_pos_be['entry']))
+21767:                                     or (_pos_be['action'] == 'SELL' and _live_px_be <= float(_pos_be['entry']))):
+21768:                                 continue
+21769:                         _p_be = float(_ad_be.closes[_ci_be])
+21770:                         _be_trig, _be_rsn = _should_breakeven_escape(
+21771:                             _ad_be, _ci_be, _p_be,
+21772:                             _pos_be['action'], float(_pos_be['entry']),
+21773:                             _sl_d0_be, sig_opp=_sig_be,
+21774:                             pos=_pos_be,
+21775:                         )
+21776:                         if _be_trig:
+21777:                             _tp_new_be = _apply_breakeven_escape(
+21778:                                 _pos_be['action'], float(_pos_be['entry']),
+21779:                                 _sl_d0_be, float(_pos_be['tp1']),
+21780:                                 bool(_pos_be.get('_partial_taken', False))
+21781:                             )
+21782:                             if _tp_new_be is not None:
+21783:                                 _old_be = float(_pos_be['tp1'])
+21784:                                 _pos_be['tp1'] = _tp_new_be
+21785:                                 _pos_be['_be_esc_done'] = True
+21786:                                 _pos_be['_be_orig_tp1'] = _old_be
+21787:                                 if _pos_be['action'] == "BUY":
+21788:                                     _pos_be['_be_low'] = float(_p_be)
+21789:                                 else:
+21790:                                     _pos_be['_be_high'] = float(_p_be)
+21791:                                 log.info(
+21792:                                     f"[BEEsc-LV-Sig] {_be_sym} "
+21793:                                     f"{_pos_be['action']} "
+21794:                                     f"TP {_old_be:.6f} → {_tp_new_be:.6f} "
+21795:                                     f"({_be_rsn})"
+21796:                                 )
+21797:                                 try:
+21798:                                     if getattr(CFG, 'PROTECTIVE_ORDERS_ENABLED', True):
+21799:                                         _sync_protective_orders(
+21800:                                             exchange, _be_sym, _pos_be)
+21801:                                 except Exception:
+21802:                                     pass
+21803:                                 try:
+21804:                                     _lv_save_state(state_file, open_pos_live)
+21805:                                 except Exception:
+21806:                                     pass
+
+--- Signal Loop & MicroPhys Gate ---
+--- match #1 @ line 21952 ---
+21948:                         except Exception as _ssl_e:
+21949:                             log.debug(
+21950:                                 f"[Signal-SL-LV] {_ssl_sym} error: {_ssl_e}")
+21951: 
+21952:                 _ordered_sigs = sorted(
+21953:                     sigs,
+21954:                     key=lambda s: (s.timestamp, s.score),
+21955:                     reverse=True,
+21956:                 )
+21957:                 for sig in _ordered_sigs:
+21958:                     sym = sig.symbol
+21959:                     if sym in open_pos_live: continue
+21960:                     if _is_live_signal_consumed(sym, sig):
+21961:                         continue
+21962: 
+21963:                     # ══ [EARLY-SKIP] قبل أي حساب فيزيائي ══
+21964:                     # هذا الفحص يمنع تكرار LevCap / SL-Clip / setup في كل دورة.
+21965:                     # بعد الدورة الأولى، الرمز يكون في إحدى هذه الحالات
+21966:                     # فنتخطاه فوراً بدون أي API call.
+21967:                     if sym in _WATCHED_SIGNALS:
+21968:                         log.debug(f"[Watch] {sym} already watched — skip")
+21969:                         continue
+21970:                     if sym in _PENDING_ORDERS:
+21971:                         log.debug(f"[Pending] {sym} already has active "
+21972:                                   f"pending — skip signal")
+21973:                         continue
+21974: 
+21975:                     # احتساب التعرّض الإجمالي (مراكز + معلّقات + مُراقَبة)
+21976:                     _total_exposure = (len(open_pos_live)
+21977:                                        + len(_PENDING_ORDERS)
+21978:                                        + len(_WATCHED_SIGNALS))
+21979:                     if (_total_exposure >= int(cfg.MAX_CONCURRENT_ASSETS)
+21980:                             and not getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False)):
+21981:                         log.debug(f"[Watch] exposure cap reached "
+21982:                                   f"({_total_exposure}≥"
+21983:                                   f"{cfg.MAX_CONCURRENT_ASSETS}) — "
+21984:                                   f"stopping scan")
+21985:                         break
+21986: 
+21987:                     # ══ [RE-ENTRY COOLDOWN] Block re-entry too soon after exit ══
+21988:                     if CFG.REENTRY_COOLDOWN_ENABLED:
+21989:                         _last_t = max(last_exit_time.get(sym, -1e18), _LV_LAST_EXIT.get(sym, -1e18))
+21990:                         _tf_sec_cd = CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 3600
+21991:                         _cd_secs = CFG.REENTRY_COOLDOWN_BARS * _tf_sec_cd
+21992:                         _elapsed = time.time() - _last_t
+21993:                         if _elapsed < _cd_secs:
+21994:                             log.debug(f"[Cooldown] {sym} blocked "
+21995:                                       f"({_elapsed:.0f}s < {_cd_secs}s)")
+21996:                             continue
+21997: 
+21998:                     # ══ [SAFETY] Adaptive correlation threshold ══
+21999:                     n_open = len(open_pos_live)
+22000:                     # أكثر مراكز → عتبة ارتباط أصرم
+22001:                     corr_thresh = cfg.CORRELATION_THRESHOLD * (
+22002:                         (0.85 ** n_open) if getattr(CFG, 'LIVE_ADAPTIVE_CORR', False) else 1.0)
+22003:                     if any(abs(corr_cache.get((sym, s), 0.0)) > corr_thresh
+22004:                            for s in open_pos_live):
+22005:                         log.debug(f"[CorrGuard] {sym} rejected "
+22006:                                   f"(threshold={corr_thresh:.3f})")
+22007:                         continue
+22008: 
+22009:                     ad = assets[sym]
+22010: 
+22011:                     _lv_clip_sl(sig, sym)
+22012:                     lmt = sig.price
+22013:                     delta = abs(lmt - sig.sl)
+22014:                     if delta < 1e-8: continue
+22015:                     if cap_live <= cfg.CAPITAL_FLOOR + 0.1: continue
+22016: 
+
+=== [9] _mp_pre_entry_gate & _mp_spawn_guardian (head) ===
+17146: def _mp_pre_entry_gate(exchange, sym: str, sig, qty: float) -> Tuple[str, float, Optional[Dict]]:
+17147:     """
+17148:     Returns (verdict, qty_to_place, mp_plan_or_None).
+17149:       verdict in ('AGREE', 'ABORT', 'AMBIGUOUS')
+17150:     """
+17151:     if not getattr(CFG, "MP_ENABLED", True):
+17152:         return "AGREE", float(qty), None
+17153: 
+17154:     _mp_subscribe_symbol(exchange, sym)
+17155:     _mp_warmup_rest_if_needed(exchange, sym)
+17156:     ev = _mp_evaluate_symbol(sym, sig.action, float(sig.sl))
+17157: 
+17158:     d = 1.0 if sig.action == "BUY" else -1.0
+17159:     dir_score = d * ev["W"]
+17160:     conf = ev["conf"]
+17161:     theta_win = float(getattr(CFG, "MP_THETA_WIN", 0.22))
+17162:     theta_lose = float(getattr(CFG, "MP_THETA_LOSE", 0.22))
+17163:     conf_min = float(getattr(CFG, "MP_CONF_MIN", 0.25))
+17164: 
+17165:     if conf >= conf_min and dir_score < -theta_lose:
+17166:         log.info(
+17167:             f"[MicroPhys] {sym} {sig.action} ABORTED — opposing flow winning "
+17168:             f"(d*W={dir_score:+.3f}, conf={conf:.2f}, I_tr={ev['I_trade']:+.2f}, "
+17169:             f"OFI={ev['OFI']:+.2f}, phi={ev['phi']:+.2f}, H={ev['H']:.2f})"
+17170:         )
+17171:         return "ABORT", 0.0, None
+17172: 
+17173:     if conf >= conf_min and dir_score > theta_win:
+17174:         log.info(
+17175:             f"[MicroPhys] {sym} {sig.action} AGREE — entering full size "
+17176:             f"(d*W={dir_score:+.3f}, conf={conf:.2f}, OFI={ev['OFI']:+.2f})"
+17177:         )
+17178:         return "AGREE", float(qty), None
+17179: 
+17180:     # ── AMBIGUOUS: enter + arm isolated 5-minute Guardian ──
+17181:     scale_in_on = bool(getattr(CFG, "MP_SCALE_IN_ENABLED", True))
+17182:     init_frac = float(getattr(CFG, "MP_AMBIGUOUS_INIT_FRAC", 0.65))
+17183:     min_not = float(getattr(CFG, "MIN_NOTIONAL", 5.0)) * 1.15
+17184:     qty_init = float(qty)
+17185:     qty_res = 0.0
+17186: 
+17187:     if scale_in_on and 0.40 <= init_frac < 0.95:
+17188:         q_i = _snap_qty(exchange, sym, float(qty) * init_frac)
+17189:         q_r = _snap_qty(exchange, sym, float(qty) - q_i)
+17190:         if q_i > 0 and q_r > 0 and (q_i * float(sig.price) >= min_not) and (q_r * float(sig.price) >= min_not):
+17191:             qty_init = q_i
+17192:             qty_res = q_r
+17193: 
+17194:     plan = {
+17195:         "armed_at": time.time(),
+17196:         "qty_reserve": float(qty_res),
+17197:         "orig_score": float(sig.score),
+17198:         "sig_sl_dist": float(abs(float(sig.price) - float(sig.sl))),
+17199:     }
+17200:     log.info(
+17201:         f"[MicroPhys] {sym} {sig.action} AMBIGUOUS — entering "
+17202:         f"init={qty_init:.6g} reserve={qty_res:.6g} + arming {CFG.MP_GUARDIAN_MIN_S:.0f}s Guardian "
+17203:         f"(d*W={dir_score:+.3f}, conf={conf:.2f})"
+17204:     )
+17205:     return "AMBIGUOUS", float(qty_init), plan
+----------------------------------------
+17208: def _mp_spawn_guardian(exchange, sym: str, pos: Dict, state_file: str,
+17209:                        open_pos_live: Dict, plan: Dict) -> None:
+17210:     """Spawn an independent, per-symbol non-blocking 5-minute Guardian worker."""
+17211:     with _MP_CTXS_LOCK:
+17212:         old_t = _MP_GUARDIANS.get(sym)
+17213:         if old_t is not None and old_t.is_alive():
+17214:             return
+17215: 
+17216:     def _guardian_job():
+17217:         _mp_subscribe_symbol(exchange, sym)
+17218:         t_start = float(plan.get("armed_at") or time.time())
+17219:         min_dur = float(getattr(CFG, "MP_GUARDIAN_MIN_S", 300.0))
+17220:         max_dur = float(getattr(CFG, "MP_GUARDIAN_MAX_S", 360.0))
+17221:         poll_s = float(getattr(CFG, "MP_GUARDIAN_POLL_S", 0.25))
+17222:         theta_win = float(getattr(CFG, "MP_THETA_WIN", 0.22))
+17223:         theta_lose = float(getattr(CFG, "MP_GUARDIAN_LOSE_THETA", 0.25))
+17224:         conf_min = float(getattr(CFG, "MP_CONF_MIN", 0.28))
+17225:         wall_min_str = float(getattr(CFG, "MP_WALL_MIN_STRENGTH", 1.5))
+17226: 
+17227:         win_streak = 0
+17228:         lose_streak = 0
+17229:         need_win_ticks = max(4, int(3.0 / max(poll_s, 0.1)))
+17230:         need_lose_ticks = max(4, int(2.0 / max(poll_s, 0.1)))
+17231:         lk = _mp_pos_lock(sym)
+17232: 
+17233:         log.info(f"[Guardian:{sym}] Started isolated 5m micro-physics watch (reserve={plan.get('qty_reserve', 0):.6g})")
+17234: 
+17235:         try:
+17236:             while not _MP_WS_STATE.get("stop", False):
+17237:                 time.sleep(poll_s)
+17238:                 now = time.time()
+17239:                 elapsed = now - t_start
+17240: 
+17241:                 with lk:
+17242:                     cur_pos = open_pos_live.get(sym)
+17243:                     if cur_pos is None or cur_pos.get("_mp_exiting") or cur_pos.get("_mp_guardian_done"):
+17244:                         break
+17245:                     action = str(cur_pos.get("action", "BUY"))
+17246:                     entry = float(cur_pos.get("entry") or 0.0)
+17247:                     sl_px = float(cur_pos.get("sl") or 0.0)
+17248:                     qty_cur = float(cur_pos.get("qty") or 0.0)
+17249:                     sl_d = float(cur_pos.get("sl_dist_initial") or abs(entry - sl_px))
+17250: 
+17251:                 if entry <= 0 or sl_d <= 1e-12 or qty_cur <= 0:
+17252:                     break
+17253: 
+17254:                 # Refresh REST only if WS feed is stale
+17255:                 ctx = _mp_get_ctx(sym)
+17256:                 with ctx["lock"]:
+17257:                     b_age = now - float(ctx["top_ts"] or 0.0)
+17258:                     nb = int(ctx["book_count"])
+17259:                 if nb < 3 or b_age > 5.0:
+17260:                     _mp_warmup_rest_if_needed(exchange, sym)
+17261: 
+17262:                 ev = _mp_evaluate_symbol(sym, action, sl_px)
+17263:                 with ctx["lock"]:
+17264:                     mid = 0.5 * (ctx["top_bid"] + ctx["top_ask"]) if (ctx["top_bid"] > 0 and ctx["top_ask"] > 0) else 0.0
+17265:                 if mid <= 0:
+17266:                     continue
+17267: 
+17268:                 d = 1.0 if action == "BUY" else -1.0
+17269:                 dir_score = d * ev["W"]
+17270:                 conf = ev["conf"]
+17271:                 loss_R = ((entry - mid) / sl_d) if action == "BUY" else ((mid - entry) / sl_d)
+17272: 
+17273:                 if conf >= conf_min and dir_score > theta_win:
+17274:                     win_streak += 1
+17275:                     lose_streak = 0
+17276:                 elif conf >= conf_min and dir_score < -theta_lose:
+17277:                     lose_streak += 1
+17278:                     win_streak = 0
+17279:                 else:
+17280:                     win_streak = max(0, win_streak - 1)
+17281:                     lose_streak = max(0, lose_streak - 1)
+17282: 
+17283:                 # ── Timeout check (>= 5m watched) ──
+17284:                 if elapsed >= min_dur:
+17285:                     if win_streak >= 2 or elapsed >= max_dur or loss_R <= 0.10:
+17286:                         with lk:
+17287:                             if sym in open_pos_live:
+17288:                                 open_pos_live[sym]["_mp_guardian_done"] = True
+17289:                                 _lv_save_state(state_file, open_pos_live)
+17290:                         log.info(f"[Guardian:{sym}] 5m watch complete ({elapsed:.0f}s) — handing off to main engine")
+17291:                         break
+17292: 
+17293:                 # ── Our side decisively won early ──
+17294:                 if win_streak >= need_win_ticks and loss_R <= 0.05:
+17295:                     with lk:
+17296:                         if sym in open_pos_live:
+17297:                             open_pos_live[sym]["_mp_guardian_done"] = True
+17298:                             _lv_save_state(state_file, open_pos_live)
+17299:                     log.info(f"[Guardian:{sym}] Battle WON early ({elapsed:.1f}s, d*W={dir_score:+.2f}) — handoff")
+17300:                     break
+17301: 
+17302:                 # ── Opposing side winning while position is in loss ──
+
+=== [10] STATE FILES ON DISK (summary only, no secrets) ===
+pending_orders_testnet.json: exists | count=0 | sample_keys=[]
+live_state_testnet.json: exists | count=0 | sample_keys=[]
+live_consumed_signals_testnet.json: exists | count=69 | sample_keys=['SYN/USDT|1795906800|BUY', 'BANANA/USDT|1795906800|SELL', 'OP/USDT|1795910400|BUY', 'SYN/USDT|1795910400|BUY', 'LINK/USDT|1795910400|BUY', 'CAKE/USDT|1795910400|BUY', 'TRX/USDT|1795910400|BUY', 'TRX/USDT|1795914000|BUY', 'SUI/USDT|1795917600|BUY', 'SUI/USDT|1795921200|BUY', 'XLM/USDT|1795935600|BUY', 'SUI/USDT|1795939200|BUY', 'ETHFI/USDT|1795939200|BUY', 'SOL/USDT|1795939200|BUY', 'WLD/USDT|1795942800|BUY']
+symbol_meta_testnet.json: exists | count=83 | sample_keys=['BAT/USDT', 'W/USDT', 'ALGO/USDT', 'JUP/USDT', 'UNI/USDT', 'TRX/USDT', 'FET/USDT', 'CHZ/USDT', 'ETHFI/USDT', 'NEAR/USDT', 'ATOM/USDT', 'PENDLE/USDT', 'SUI/USDT', 'XLM/USDT', 'AVAX/USDT']

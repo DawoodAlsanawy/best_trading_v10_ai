@@ -12285,11 +12285,12 @@ def execute_post_only(exchange, symbol: str, side: str, qty: float,
         fill_ratio = total_filled / qty
         reason = 'filled' if fill_ratio >= 0.98 else 'partial'
 
-        # Optional market top-up for remainder
+        # Optional market top-up for remainder (MUST honor reduceOnly!)
         if fill_ratio < 0.98 and fallback_market and remaining > 0:
             try:
                 mp = last_ask if side == 'buy' else last_bid
-                o = exchange.create_order(symbol, 'market', side, remaining)
+                _top_p = {'reduceOnly': True} if reduce_only else {}
+                o = exchange.create_order(symbol, 'market', side, remaining, None, params=_top_p)
                 fp = float(o.get('average') or mp)
                 total_cost += fp * remaining
                 total_filled += remaining
@@ -15311,11 +15312,10 @@ def place_pending_entry(exchange, sym: str, side: str, qty: float,
     if _exec_mode == "gtx":
         try:
             o = exchange.create_order(
-                sym, 'limit', side, qty, target,
-                params={'timeInForce': 'GTX'}
+                sym, 'market', side, qty
             )
         except Exception as e:
-            log.debug(f"[Pending] {sym} GTX rejected @ {target:.6f}: {e}")
+            log.warning(f"[Pending] {sym} entry order rejected @ {target:.6f}: {e}")
             return None
 
     entry_fi = 0
@@ -16212,6 +16212,11 @@ def _lv_ensure_protection(exchange, sym, pos, now) -> None:
             prot_orders = [o for o in orders if _is_protective_order(o)]
             has_sl = any(not _is_tp_protective(o) for o in prot_orders)
             if not has_sl:
+                _st_chk = _lv_sync_with_exchange(exchange, sym, pos)
+                pos['_sync_ts'] = now
+                if _st_chk == 'closed':
+                    log.info(f"[Prot] {sym} STOP triggered & position closed on exchange")
+                    return
                 log.critical(
                     f"[Prot] {sym} STOP order NOT FOUND on exchange "
                     f"-- re-placing"
@@ -17230,7 +17235,7 @@ def _mp_spawn_guardian(exchange, sym: str, pos: Dict, state_file: str,
         need_lose_ticks = max(4, int(2.0 / max(poll_s, 0.1)))
         lk = _mp_pos_lock(sym)
 
-        log.info(f"[Guardian:{sym}] Started isolated 5m micro-physics watch (reserve={plan.get('qty_reserve', 0):.6g})")
+        log.info(f"[Guardian:{sym}] Started isolated {min_dur:.0f}s micro-physics watch (reserve={plan.get('qty_reserve', 0):.6g})")
 
         try:
             while not _MP_WS_STATE.get("stop", False):
@@ -17377,9 +17382,29 @@ def _mp_spawn_guardian(exchange, sym: str, pos: Dict, state_file: str,
                         p_live = open_pos_live.get(sym)
                         if p_live is None or p_live.get("_mp_exiting"):
                             break
+                        _snap_p = dict(p_live)
                         p_live["_mp_exiting"] = True
                         q_exit = float(p_live.get("qty") or 0.0)
                         act_exit = str(p_live.get("action", "BUY"))
+
+                    # Check if Binance SL/TP already closed this position before sending exit
+                    if _lv_exit_precheck(exchange, sym, _snap_p) == 'closed':
+                        try:
+                            _cancel_all_protective_orders(exchange, sym)
+                        except Exception:
+                            pass
+                        with lk:
+                            p_fin = open_pos_live.pop(sym, None)
+                            if p_fin is not None:
+                                _lv_on_exchange_closed(exchange, sym, p_fin, "ExchangeClosed")
+                                _LV_LAST_EXIT[sym] = time.time()
+                                _lv_save_state(state_file, open_pos_live)
+                        log.info(f"[Guardian:{sym}] Position already closed on exchange — exiting watch")
+                        break
+
+                    with lk:
+                        if sym in open_pos_live:
+                            q_exit = float(open_pos_live[sym].get("qty") or q_exit)
 
                     exit_side = "sell" if act_exit == "BUY" else "buy"
                     exec_px = mid
@@ -17397,6 +17422,18 @@ def _mp_spawn_guardian(exchange, sym: str, pos: Dict, state_file: str,
                         log.warning(f"[Guardian:{sym}] Plan-B exit error: {_ex_e}")
 
                     if not closed_ok:
+                        if _lv_exit_precheck(exchange, sym, _snap_p) == 'closed':
+                            try:
+                                _cancel_all_protective_orders(exchange, sym)
+                            except Exception:
+                                pass
+                            with lk:
+                                p_fin = open_pos_live.pop(sym, None)
+                                if p_fin is not None:
+                                    _lv_on_exchange_closed(exchange, sym, p_fin, "ExchangeClosed")
+                                    _LV_LAST_EXIT[sym] = time.time()
+                                    _lv_save_state(state_file, open_pos_live)
+                            break
                         try:
                             _mo = exchange.create_order(sym, "market", exit_side, q_exit, None, params={"reduceOnly": True})
                             _vf = verify_fill(exchange, _mo["id"], sym, timeout_s=3.0)
@@ -17404,6 +17441,14 @@ def _mp_spawn_guardian(exchange, sym: str, pos: Dict, state_file: str,
                                 exec_px = float(_vf["avg_price"] or mid)
                                 closed_ok = True
                         except Exception as _me:
+                            if "-2022" in str(_me) and _lv_exit_precheck(exchange, sym, _snap_p) == 'closed':
+                                with lk:
+                                    p_fin = open_pos_live.pop(sym, None)
+                                    if p_fin is not None:
+                                        _lv_on_exchange_closed(exchange, sym, p_fin, "ExchangeClosed")
+                                        _LV_LAST_EXIT[sym] = time.time()
+                                        _lv_save_state(state_file, open_pos_live)
+                                break
                             log.error(f"[Guardian:{sym}] Plan-B market fallback failed: {_me}")
 
                     if closed_ok:
@@ -22152,8 +22197,14 @@ def run_live(cfg, exchange):
 
                     qty = min(qty_risk_based, qty_leverage_based)
 
-                    # ══ [NOTIONAL CAP] ══
+                    # ══ [NOTIONAL CAP + EXCHANGE MAX QTY CAP] ══
                     qty = cap_notional(qty, lmt)
+                    try:
+                        _max_q_lim = ((exchange.market(sym).get('limits') or {}).get('amount') or {}).get('max')
+                        if _max_q_lim and float(_max_q_lim) > 0:
+                            qty = min(qty, float(_max_q_lim))
+                    except Exception:
+                        pass
 
                     if qty * lmt < cfg.MIN_NOTIONAL:
                         continue
@@ -23792,6 +23843,7 @@ if __name__=="__main__":
 # python trading_published_pro_1h.py --mode backtest --nassets 100 --timeframe 4h --enable-sell --sell-gauge-pct 100 --tp-mult 7 --sl-widen-mult 0.8 --partial-tp-r 3 --maxcon 5 --workers 4 --history-days 730 --po-wait-s 300 --be-escape --be-escape-move-r 0.3 --be-escape-min-profit-r 0.1 --no-be-escape-ema --no-dynamic-trail --heat-max 0.05 --capital 10 --rule-filter --rule-min-score 3  --history-days 365 --timeframe 1h --no-reentry-cooldown --analytics
 
 # [LIVE-PARITY-FIXES] applied
+# [FIX-REDUCEONLY-GUARDIAN-APPLIED]
 # [MICRO-PHYSICS-GUARDIAN-APPLIED]
 # [LEVEL1-LIVE-SAFETY-APPLIED]
 

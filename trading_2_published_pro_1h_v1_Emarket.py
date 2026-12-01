@@ -15284,8 +15284,7 @@ def place_pending_entry(exchange, sym: str, side: str, qty: float,
     if _exec_mode == "gtx":
         try:
             o = exchange.create_order(
-                sym, 'limit', side, qty, target,
-                params={'timeInForce': 'GTX'}
+                sym, 'market', side, qty
             )
         except Exception as e:
             log.debug(f"[Pending] {sym} GTX rejected @ {target:.6f}: {e}")
