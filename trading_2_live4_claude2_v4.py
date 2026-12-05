@@ -260,7 +260,7 @@ class Config:
     timeframe: str = "1h"
     history_days: int = 730
 
-    N: int = 6; W: int = 20; L: int = 10; K: int = 8
+    N: int = 24; W: int = 20; L: int = 10; K: int = 8
     EMA_SPAN: int = 200; ATR_PERIOD: int = 14
 
     W_CURV: float=1.0; W_VOL: float=1.0; W_ENTROPY: float=2.0
@@ -1774,7 +1774,7 @@ _SUBBARS_TF_MAP = {
     "30m": "5m",   # 6 sub-bars
     "1h":  "5m",   # 12 sub-bars
     "2h":  "15m",  # 8 sub-bars
-    "4h":  "15m",  # 16 sub-bars
+    "4h":  "5m",  # 16 sub-bars
     "6h":  "30m",  # 12 sub-bars
     "8h":  "30m",  # 16 sub-bars
     "12h": "1h",   # 12 sub-bars

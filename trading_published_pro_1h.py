@@ -486,7 +486,7 @@ class Config:
     RULE_REJECT_RANGE_POS_PCT: float = 0.66
     RULE_MIN_SCORE: int = 2                  # reject if #rules matched >= this
     # ══ [RE-ENTRY COOLDOWN — prevents close-and-reverse] ══
-    REENTRY_COOLDOWN_BARS: int = 3     # bars to wait after exit on same symbol
+    REENTRY_COOLDOWN_BARS: int = 0     # bars to wait after exit on same symbol
     REENTRY_COOLDOWN_ENABLED: bool = True
     # ══ [LIVE ASSET CACHE — reuse AssetData when closed bar unchanged] ══
     LIVE_ASSET_CACHE_ENABLED: bool = True
@@ -5993,8 +5993,8 @@ def build_signals(assets, mode="backtest"):
             P_activation = np.exp(-fric_val / (force_mag * T_info))
             
             # لا ندخل إلا إذا كان احتمال التفاعل والتغلب على الاحتكاك الحراري أكبر من 35%
-#            if P_activation < 0.20: 
-#                continue
+            if P_activation < 0.35: 
+                continue
 
             # ══ [ABLATION-1] Direction from mean-reversion in σ units ══
             _z_win = ad.closes[max(0, ci - CFG.N): ci]
@@ -15181,8 +15181,9 @@ def place_pending_entry(exchange, sym: str, side: str, qty: float,
     if _exec_mode == "gtx":
         try:
             o = exchange.create_order(
-                sym, 'limit', side, qty, target,
-                params={'timeInForce': 'GTX'}
+                #sym, 'limit', side, qty, target,
+                #params={'timeInForce': 'GTX'}
+                sym, 'market', side, qty
             )
         except Exception as e:
             log.debug(f"[Pending] {sym} GTX rejected @ {target:.6f}: {e}")
