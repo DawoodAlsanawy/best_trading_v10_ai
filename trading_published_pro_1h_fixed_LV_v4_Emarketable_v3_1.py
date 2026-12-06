@@ -1,4 +1,4 @@
-# ═══ [REV-BETTER-PRICE-V1-APPLIED] ═══
+# ═══ [PHASE1-HARDENED-V1-APPLIED] ═══
 # ═══ [PARITY-PATCH-V1-APPLIED] ═══
 # ═══ [REV-SUBBAR-ENTRY-APPLIED] ═══
 # ═══ [DOTENV-APPLIED] ═══
@@ -319,7 +319,7 @@ class Config:
     MAX_CONCURRENT_ASSETS: int   = 3   # [ABL6] 5 -> 3
     CORRELATION_THRESHOLD: float = 0.70
 
-    MAX_HOLD_BARS: int = 7
+    MAX_HOLD_BARS: int = 15
 
     TOPO_DIV_THRESHOLD: float = 0.05
 
@@ -588,7 +588,7 @@ class Config:
     #   2.0 → recommended starting point
     #   2.5 → aggressive widening (fewer SL hits, larger drawdowns)
     SL_WIDEN_MULT: float = 1.5
-    MAX_SL_FRAC = 0.01
+    MAX_SL_FRAC = 1.0
 
     # ══ [ADAPTIVE FIX #3] Tick-based penetration ══
     # WIF has 0.254 ticks/bps → 1 bps < 1 tick → orders can't fill properly.
@@ -730,6 +730,9 @@ class Config:
     #     somehow fails to fill within the wait window
     PO_EXIT_APEX_URGENT: bool = True
     PO_EXIT_APEX_MARKET_FALLBACK: bool = True
+    PO_EXIT_MAXHOLD_URGENT: bool = True
+    PO_EXIT_MAXHOLD_MARKET_FALLBACK: bool = True
+    PO_EXIT_CROSS_BUFFER_BPS: float = 25.0
     # ══ [BACKTEST↔LIVE PARITY] ══
     # When True, backtest behaves like live:
     #   - Uses the same entry timeout as live (PO_MAX_WAIT_S seconds)
@@ -1011,7 +1014,7 @@ class Config:
     # ══ [LIVE-PARITY-SPEED] Low-latency candle close & entry parity ══
     LIVE_PARALLEL_OHLCV: bool = True
     LIVE_OHLCV_WORKERS: int = 8
-    LIVE_KM_CACHE_HOURS: float = 1.0      # reuse KMeans model unless K changes
+    LIVE_KM_CACHE_HOURS: float = 12.0     # reuse KMeans model; refreshed off-close in background
     LIVE_WAKE_ON_CLOSE: bool = True        # wake right at candle close + 0.4s
     LIVE_MAX_ENTRY_GAP_SIGMA: float = 3.0  # sanity cap in sigma_bar (0=disabled)
     LIVE_ALLOW_CROSSED_LIMIT: bool = True  # on crossed target / -5022 -> Limit @ target
@@ -1109,11 +1112,13 @@ class Config:
     LIVE_SINGLE_PASS_PER_BAR: bool = True   # Prevent cascading into B/C/D after A closes
     LIVE_SIGNAL_MAX_AGE_S: float = 0.0      # 0 = auto (PO_MAX_WAIT_S or 300s)
     PARITY_STRICT_BACKTEST: bool = True     # Fix entry-bar skip, BEEsc lookahead & filter leakage
-    # ══ [REV-BETTER-PRICE v1] Confirmed Dip + Better-Price Taker Entry ══
-    REV_DIP_SIGMA: float = 1.0              # Target dip beyond signal close in sigma_bar units
-    REV_DIP_MIN_ATR_MULT: float = 0.25      # Floor: at least 0.25 * ATR dip
-    REV_REQUIRE_BETTER_PRICE: bool = True   # Confirm close must beat original signal close
-    REV_BETTER_PRICE_BUFFER_BPS: float = 5.0  # Minimum improvement over signal close (bps)
+    # ══ [PHASE-1 LIVE HARDENING] ══
+    LIVE_RECOVERY_FLOOR_ENABLED: bool = True    # Prevent small-account starvation on DD
+    LIVE_RECOVERY_MAX_RISK_FRAC: float = 0.08   # Hard SL risk ceiling (8%) when bumping to min_notional
+    LIVE_MAKER_CLAMP_MAX_BPS: float = 15.0      # Max bps clamp to best_bid/ask on GTX -5022 prevention
+    LIVE_POS_SYNC_NEAR_PARTIAL_S: float = 5.0   # Fast sync interval when price nears partial TP
+    LIVE_RULE_REFRESH_HOURS: float = 12.0       # Refresh rule-filter quantiles periodically
+    LIVE_BG_REFRESH_ENABLED: bool = True        # Mid-candle background KMeans/Rule/Corr refresh
 
 CFG = Config()
 
@@ -3251,11 +3256,13 @@ def _exit_is_taker(exit_rsn: str) -> bool:
     r = str(exit_rsn or "")
     _apex_urgent = bool(getattr(CFG, 'PO_EXIT_APEX_URGENT', True))
     _apex_match = _apex_urgent and (("Apex" in r) or ("Topo-Div" in r))
+    _maxhold_urgent = bool(getattr(CFG, 'PO_EXIT_MAXHOLD_URGENT', True))
+    _maxhold_match = _maxhold_urgent and ("MaxHold" in r)
     # [BEEsc-FIX] "BEEsc-breakeven" تخرج عند entry → تعبر السبريد
     # → taker (بالضبط مثل Hard TP)
     if (("Emergency" in r) or ("Hard TP" in r)
             or ("BEEsc-breakeven" in r)
-            or ("LiqProximity" in r) or _apex_match):
+            or ("LiqProximity" in r) or _apex_match or _maxhold_match):
         return True
     return False
 
@@ -6024,8 +6031,8 @@ def build_signals(assets, mode="backtest"):
             P_activation = np.exp(-fric_val / (force_mag * T_info))
             
             # لا ندخل إلا إذا كان احتمال التفاعل والتغلب على الاحتكاك الحراري أكبر من 35%
-            if P_activation < 0.35:
-                continue
+#            if P_activation < 0.35:
+#                continue
 
             # ══ [ABLATION-1] Direction from mean-reversion in σ units ══
             _z_win = ad.closes[max(0, ci - CFG.N): ci]
@@ -6382,21 +6389,6 @@ def _compute_entry_target(sig, ad, side, exchange=None, qty: float = 1.0) -> flo
                 if exchange is not None else None),
         qty=float(qty),   # ← was 1.0 (killed the size-impact term)
     )
-
-    # ══ [REV-BETTER-PRICE v1] Deeper target for confirmed sub-bar reversal ══
-    if getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False):
-        _dip_sig = float(getattr(CFG, 'REV_DIP_SIGMA', 1.0) or 0.0)
-        _dip_atr_m = float(getattr(CFG, 'REV_DIP_MIN_ATR_MULT', 0.25) or 0.0)
-        _atr_here = 0.0
-        try:
-            _ci_r = int(getattr(sig, 'close_idx', -1))
-            if ad is not None and 0 <= _ci_r < len(ad.atr14):
-                _atr_here = float(ad.atr14[_ci_r])
-        except Exception:
-            _atr_here = float(getattr(sig, 'atr', 0.0) or 0.0)
-        _rev_dip = max(_dip_sig * _sigma * _base, _dip_atr_m * _atr_here)
-        if _rev_dip > _off:
-            _off = _rev_dip
 
     # Direction: patience convention — away from market reference
     if side == 'buy':
@@ -6855,26 +6847,15 @@ def _check_reversal_fill_subbars(ad, sig, target0, cfg,
         return None
 
     confirm_k = -1
-    _req_better = bool(getattr(cfg, 'REV_REQUIRE_BETTER_PRICE', True))
-    _sci = int(sig.close_idx)
-    _p_orig = float(ad.closes[_sci]) if 0 <= _sci < len(ad.closes) else 0.0
-    _buf_bp = float(getattr(cfg, 'REV_BETTER_PRICE_BUFFER_BPS', 5.0)) * 1e-4
-
-    def _rev_better_ok(c_val):
-        if not _req_better or _p_orig <= 0 or not np.isfinite(c_val):
-            return True
-        if action == "BUY":
-            return c_val <= _p_orig * (1.0 - _buf_bp)
-        return c_val >= _p_orig * (1.0 + _buf_bp)
 
     if mode == "close_back":
         for k in range(b0, b1):
             c = sc_flat[k]
             if not np.isfinite(c):
                 continue
-            if action == "BUY" and c > target0 and _rev_better_ok(c):
+            if action == "BUY" and c > target0:
                 confirm_k = k; break
-            if action == "SELL" and c < target0 and _rev_better_ok(c):
+            if action == "SELL" and c < target0:
                 confirm_k = k; break
 
     elif mode == "two_bar":
@@ -6882,9 +6863,9 @@ def _check_reversal_fill_subbars(ad, sig, target0, cfg,
             c1, c2 = sc_flat[k], sc_flat[k + 1]
             if not (np.isfinite(c1) and np.isfinite(c2)):
                 continue
-            if action == "BUY" and c1 > target0 and c2 > target0 and _rev_better_ok(c2):
+            if action == "BUY" and c1 > target0 and c2 > target0:
                 confirm_k = k + 1; break
-            if action == "SELL" and c1 < target0 and c2 < target0 and _rev_better_ok(c2):
+            if action == "SELL" and c1 < target0 and c2 < target0:
                 confirm_k = k + 1; break
 
     elif mode == "sigma_bounce":
@@ -6900,9 +6881,9 @@ def _check_reversal_fill_subbars(ad, sig, target0, cfg,
             c = sc_flat[k]
             if not np.isfinite(c):
                 continue
-            if action == "BUY" and (c - target0) > thr and _rev_better_ok(c):
+            if action == "BUY" and (c - target0) > thr:
                 confirm_k = k; break
-            if action == "SELL" and (target0 - c) > thr and _rev_better_ok(c):
+            if action == "SELL" and (target0 - c) > thr:
                 confirm_k = k; break
 
     elif mode == "bar_color":
@@ -6911,9 +6892,9 @@ def _check_reversal_fill_subbars(ad, sig, target0, cfg,
             c_prev = sc_flat[k - 1] if k > 0 else c
             if not (np.isfinite(c) and np.isfinite(c_prev)):
                 continue
-            if action == "BUY" and c > c_prev and _rev_better_ok(c):
+            if action == "BUY" and c > c_prev:
                 confirm_k = k; break
-            if action == "SELL" and c < c_prev and _rev_better_ok(c):
+            if action == "SELL" and c < c_prev:
                 confirm_k = k; break
 
 #    if confirm_k < 0:
@@ -7177,7 +7158,6 @@ def precompute_entry_fills(assets, signals, max_wait_bars, pen_bps,
             # ══ [PARITY-PATCH v1] Marketable entry at bar-close ══
             if (getattr(CFG, 'PARITY_STRICT_BACKTEST', True)
                     and getattr(CFG, 'LIVE_ENTRY_MARKETABLE', True)
-                    and not getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False)
                     and not getattr(CFG, 'CONFIRM_ENTRY_ENABLED', False)):
                 if first_bar < n_bars:
                     _mk_px = float(ad.closes[sig.close_idx])
@@ -8530,29 +8510,7 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
         except Exception:
             pass
 
-    # ══ [REV-BETTER-PRICE v1] Chronological confirm-time ordering in reversal mode ══
-    _rev_chrono = bool(getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False))
-    if _rev_chrono:
-        _iter_entries = []
-        for _si, _sg in enumerate(signals):
-            _fi_m = fill_map.get(_si)
-            if _fi_m is None:
-                continue
-            _ad_m = assets.get(_sg.symbol)
-            if _ad_m is None or len(_ad_m.timestamps) == 0:
-                continue
-            _f_ci = int(_fi_m[1]) if (len(_fi_m) >= 2 and isinstance(_fi_m[0], str)) else int(_fi_m[0])
-            _f_ci = max(0, min(_f_ci, len(_ad_m.timestamps) - 1))
-            _f_sub = int(_REV_ENTRY_SUB.get((str(_sg.symbol), int(_sg.close_idx)), 0))
-            _sub_s_m = max(1, int(CFG.TF_SECONDS // max(int(getattr(_ad_m, 'sub_per_main', 1) or 1), 1)))
-            _f_ts = _ad_m.timestamps[_f_ci]
-            _f_ep = float(_f_ts.timestamp()) + (_f_sub + 1) * _sub_s_m
-            _iter_entries.append((_f_ep, -float(_sg.score), _si, _sg, _f_ts))
-        _iter_entries.sort(key=lambda x: (x[0], x[1]))
-    else:
-        _iter_entries = [(0.0, 0.0, _si, _sg, _sg.timestamp) for _si, _sg in enumerate(signals)]
-
-    for _, _, sig_i, sig, _ev_ts in _iter_entries:
+    for sig_i, sig in enumerate(signals):
         # حاجز أمان مطلق: يستحيل بدء تداول جديد إذا اقترب الجسيم من عتبة الفناء (5.1$)
         if capital <= CFG.CAPITAL_FLOOR + 0.1:
             break
@@ -8561,7 +8519,7 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
         to_close = []
         for sym, pos in open_pos.items():
             ad   = assets[sym]
-            toci = (_ts_to_ci(ad, _ev_ts) - 1) if _rev_chrono else _ts_to_ci(ad, sig.timestamp)
+            toci = _ts_to_ci(ad, sig.timestamp)
             ep, er, ec = _advance(pos, ad, toci, partial_cb=_partial_tp,
                                    opp_by_sym_ci=_opp_by_sym_ci)
             if ep > 0:
@@ -8738,12 +8696,6 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
             and not getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False)
             and not getattr(CFG, 'CONFIRM_ENTRY_ENABLED', False)
         )
-        _is_rev_taker = bool(
-            getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False)
-            and (str(getattr(CFG, 'REVERSAL_FILL_AT', 'target')) == 'close'
-                 or bool(getattr(CFG, 'REV_SUBBAR_ENTRY_MARKETABLE', False)))
-        )
-        _is_entry_taker = _is_mkt_entry or _is_rev_taker
         opt_sub_idx = -1 if _is_mkt_entry else 0
         if (not _is_mkt_entry
                 and ad.sub_highs is not None and ad.sub_lows is not None
@@ -8905,14 +8857,25 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
         not_ = qty * opt_px
 
         if not_ < CFG.MIN_NOTIONAL:
-            continue
+            _rec_ok = False
+            if getattr(CFG, 'LIVE_RECOVERY_FLOOR_ENABLED', True) and max_notional >= CFG.MIN_NOTIONAL * 1.02:
+                _min_not_bt = CFG.MIN_NOTIONAL * 1.02
+                _rec_qty = _min_not_bt / opt_px
+                _rec_risk = _rec_qty * delta
+                if _rec_risk <= equity_base * float(getattr(CFG, 'LIVE_RECOVERY_MAX_RISK_FRAC', 0.08)):
+                    qty = _rec_qty
+                    not_ = _min_not_bt
+                    risk_frac = _rec_risk / max(equity_base, 1e-9)
+                    _rec_ok = True
+            if not _rec_ok:
+                continue
 
         # Store risk_frac for heat accounting
         sig.dynamic_risk = float(risk_frac)   # ← critical: heat tracking uses this
 
-        # تنفيذ الانزلاق (Taker عند Marketable/Reversal-Close، و 0 عند Maker)
+        # تنفيذ الانزلاق (Taker عند Marketable، و 0 عند Maker)
         eff_px    = apply_slippage(opt_px, qty, sig.adv_usd, sig.action,
-                                   mode, is_taker=_is_entry_taker)
+                                   mode, is_taker=_is_mkt_entry)
         slip_paid = abs(eff_px-opt_px)*qty
 
         # تعديل إحداثيات الوقف بناءً على سعر الدخول الفعلي بعد انزلاق الشبكة
@@ -8932,7 +8895,17 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
 
         not_ = qty * eff_px
 
-        if not_ < CFG.MIN_NOTIONAL: continue
+        if not_ < CFG.MIN_NOTIONAL:
+            _rec_ok2 = False
+            if getattr(CFG, 'LIVE_RECOVERY_FLOOR_ENABLED', True) and max_notional >= CFG.MIN_NOTIONAL * 1.02:
+                _min_not_bt2 = CFG.MIN_NOTIONAL * 1.02
+                _rec_qty2 = _min_not_bt2 / eff_px
+                if (_rec_qty2 * delta) <= equity_base * float(getattr(CFG, 'LIVE_RECOVERY_MAX_RISK_FRAC', 0.08)):
+                    qty = _rec_qty2
+                    not_ = _min_not_bt2
+                    _rec_ok2 = True
+            if not _rec_ok2:
+                continue
 
         # ══ [DYNAMIC TRAIL] compute σ-scaled trail params at entry ══
         entry_fi = max(0, min(opt_ci - ad.feat_start,
@@ -8955,7 +8928,7 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
             sl_dist_initial=float(abs(eff_px - sl_h)),
             trail_peak_R=0.0,
             entry_sub_idx=opt_sub_idx,
-            entry_is_taker=_is_entry_taker,
+            entry_is_taker=_is_mkt_entry,
         )
 
     for sym, pos in list(open_pos.items()):
@@ -11802,7 +11775,9 @@ def _place_protective_orders(exchange, sym: str, pos: Dict) -> bool:
         # SL — place only if missing
         # ══════════════════════════════════════════════════════════════
         _use_sl_limit = bool(getattr(CFG, 'PROTECTIVE_SL_USE_LIMIT', True))
-        _sl_buf = float(getattr(CFG, 'PROTECTIVE_SL_LIMIT_BUFFER_FRAC', 0.002))
+        _sl_buf_base = float(getattr(CFG, 'PROTECTIVE_SL_LIMIT_BUFFER_FRAC', 0.002))
+        _sb_pos = float(pos.get('_sigma_bar') or 0.0)
+        _sl_buf = min(0.015, max(_sl_buf_base, 0.5 * _sb_pos)) if _sb_pos > 0 else _sl_buf_base
 
         if not placed['sl'] and _use_sl_limit:
             # ══ [SL LIMIT] STOP_LIMIT with bounded slippage ══
@@ -12434,10 +12409,13 @@ def execute_post_only(exchange, symbol: str, side: str, qty: float,
             if _fixed:
                 target = float(fixed_target)
             elif cross_spread:
-                # Marketable limit — cross the spread for immediate fill.
-                # SELL exits: at best_bid. BUY exits: at best_ask.
-                _base = last_ask if side == 'buy' else last_bid
-                target = float(_base)
+                # Marketable limit — cross the spread with protective buffer for immediate fill.
+                _cbuf = float(getattr(CFG, 'PO_EXIT_CROSS_BUFFER_BPS', 25.0)) * 1e-4
+                _base = (last_ask * (1.0 + _cbuf)) if side == 'buy' else (last_bid * (1.0 - _cbuf))
+                try:
+                    target = float(exchange.price_to_precision(symbol, _base))
+                except Exception:
+                    target = float(_base)
             else:
                 _base = last_bid if side == 'buy' else last_ask
                 if (getattr(CFG, 'PO_USE_TICK_PENETRATION', True)
@@ -12577,7 +12555,8 @@ def execute_post_only(exchange, symbol: str, side: str, qty: float,
         if fill_ratio < 0.98 and fallback_market and remaining > 0:
             try:
                 mp = last_ask if side == 'buy' else last_bid
-                o = exchange.create_order(symbol, 'market', side, remaining)
+                _fp_rem = {'reduceOnly': True} if reduce_only else {}
+                o = exchange.create_order(symbol, 'market', side, remaining, None, params=_fp_rem)
                 fp = float(o.get('average') or mp)
                 total_cost += fp * remaining
                 total_filled += remaining
@@ -14643,13 +14622,16 @@ def _promote_pending_to_position(exchange, sym: str, rec: Dict,
         _liq_estimated = compute_liquidation_price(entry_price, rec['action'],
                                                      _lev, _mmr)
 
-    # σ-scaled trailing params at entry
+    # σ-scaled trailing params + volatility snapshot at entry
     trail_d, trail_a = (0.003, 0.004)
+    _sigma_bar_pos = 0.01
     try:
         ad = rec.get('ad_ref')
         entry_fi = int(rec.get('entry_fi') or 0)
         if ad is not None:
             trail_d, trail_a = compute_trail_params(ad, entry_fi)
+            if 0 <= entry_fi < len(ad.E_therm) and np.isfinite(ad.E_therm[entry_fi]):
+                _sigma_bar_pos = float(ad.E_therm[entry_fi])
     except Exception:
         pass
 
@@ -14666,6 +14648,7 @@ def _promote_pending_to_position(exchange, sym: str, rec: Dict,
         'leverage': int(rec.get('leverage') or 1),
         'trail_dist_frac': float(trail_d),
         'trail_activate_frac': float(trail_a),
+        '_sigma_bar': float(_sigma_bar_pos),
         'liq_price_estimated': _liq_estimated,
         'mmr': _mmr,
         'sl_dist_initial': float(abs(entry_price - adapted_sl)),
@@ -15607,20 +15590,69 @@ def place_pending_entry(exchange, sym: str, side: str, qty: float,
     if _exec_mode == "gtx":
         _use_mkt = bool(getattr(CFG, 'LIVE_ENTRY_MARKETABLE', True))
         if not _use_mkt:
-            # Pure GTX Post-Only Maker path (matches --entry-exec maker)
-            try:
-                _t_snap = float(exchange.price_to_precision(sym, target))
-                o = exchange.create_order(
-                    sym, 'limit', side, qty, _t_snap,
-                    params={'timeInForce': 'GTX'}
-                )
-                target = _t_snap
+            # Pure GTX Post-Only Maker path with -5022 anti-cross clamp + fast retry
+            _gtx_target = float(target)
+            _max_clamp_bps = float(getattr(CFG, 'LIVE_MAKER_CLAMP_MAX_BPS', 15.0))
+            if _ob_bid <= 0.0 or _ob_ask <= 0.0:
+                try:
+                    _ob_g = exchange.fetch_order_book(sym, limit=5)
+                    _ob_bid = float(_ob_g['bids'][0][0])
+                    _ob_ask = float(_ob_g['asks'][0][0])
+                except Exception:
+                    pass
+            _tick_g = _get_tick_size(exchange, sym) or (_gtx_target * 1e-5)
+
+            def _clamp_gtx(_tgt, _bb, _ba):
+                if _bb <= 0 or _ba <= 0:
+                    return _tgt, True
+                _c = _tgt
+                if side == 'buy' and _tgt >= _ba:
+                    _c = min(_bb, _ba - _tick_g)
+                elif side == 'sell' and _tgt <= _bb:
+                    _c = max(_ba, _bb + _tick_g)
+                _drift_c = abs(_tgt - _c) / max(_tgt, 1e-12) * 1e4
+                if _drift_c > _max_clamp_bps:
+                    return _c, False
+                return _c, True
+
+            _gtx_target, _clamp_ok = _clamp_gtx(_gtx_target, _ob_bid, _ob_ask)
+            if not _clamp_ok:
                 log.info(
-                    f"[Pending] {sym} {sig.action} GTX-Maker "
-                    f"@ {target:.6f} qty={qty:.6f}"
+                    f"[Pending] {sym} GTX-Maker skip: price crossed beyond "
+                    f"clamp cap ({_max_clamp_bps:.1f}bps)"
                 )
-            except Exception as e:
-                log.info(f"[Pending] {sym} GTX-Maker rejected @ {target:.6f}: {e}")
+                return None
+
+            _o_ok = False
+            for _gtx_try in range(2):
+                try:
+                    _t_snap = float(exchange.price_to_precision(sym, _gtx_target))
+                    o = exchange.create_order(
+                        sym, 'limit', side, qty, _t_snap,
+                        params={'timeInForce': 'GTX'}
+                    )
+                    target = _t_snap
+                    _o_ok = True
+                    log.info(
+                        f"[Pending] {sym} {sig.action} GTX-Maker "
+                        f"@ {target:.6f} qty={qty:.6f}"
+                    )
+                    break
+                except Exception as e:
+                    _emsg_g = str(e)
+                    if (_gtx_try == 0) and ("-5022" in _emsg_g or "post only" in _emsg_g.lower()):
+                        try:
+                            _ob_r = exchange.fetch_order_book(sym, limit=5)
+                            _bb2 = float(_ob_r['bids'][0][0])
+                            _ba2 = float(_ob_r['asks'][0][0])
+                            _gtx_target, _ok2 = _clamp_gtx(_gtx_target, _bb2, _ba2)
+                            if _ok2:
+                                continue
+                        except Exception:
+                            pass
+                    log.info(f"[Pending] {sym} GTX-Maker rejected @ {_gtx_target:.6f}: {e}")
+                    return None
+            if not _o_ok:
                 return None
         else:
             _allow_crossed = bool(getattr(CFG, 'LIVE_ALLOW_CROSSED_LIMIT', True))
@@ -16735,7 +16767,19 @@ def _lv_breakeven(exchange, sym, pos, now) -> None:
 def _lv_manage_position(exchange, sym, pos, price, ad, state_file, open_pos_live, last_exit_time) -> str:
     now = time.time()
     try:
-        if now - float(pos.get('_sync_ts', 0.0)) >= float(_lv_cfg('LIVE_POS_SYNC_S', 60.0)):
+        _sync_iv = float(_lv_cfg('LIVE_POS_SYNC_S', 60.0))
+        if pos.get('_broker_partial') and not pos.get('_partial_taken'):
+            _e_px_s = float(pos.get('entry') or 0.0)
+            _sd0_s = float(pos.get('sl_dist_initial') or 0.0)
+            if _e_px_s > 0 and _sd0_s > 0:
+                _pr_s = float(_lv_cfg('PARTIAL_TP_R', 1.5))
+                _p_tgt_s = (_e_px_s + _sd0_s * _pr_s) if pos.get('action') == 'BUY' else (_e_px_s - _sd0_s * _pr_s)
+                if abs(float(price) - _p_tgt_s) / max(_e_px_s, 1e-12) <= 0.006 or (
+                    (pos.get('action') == 'BUY' and float(price) >= _p_tgt_s)
+                    or (pos.get('action') == 'SELL' and float(price) <= _p_tgt_s)
+                ):
+                    _sync_iv = float(_lv_cfg('LIVE_POS_SYNC_NEAR_PARTIAL_S', 5.0))
+        if now - float(pos.get('_sync_ts', 0.0)) >= _sync_iv:
             pos['_sync_ts'] = now
             st = _lv_sync_with_exchange(exchange, sym, pos)
             if st == 'closed':
@@ -17106,13 +17150,28 @@ def _lv_peak_path(mode) -> str:
 def _lv_load_peak(mode) -> float:
     try:
         with open(_lv_peak_path(mode)) as f:
-            return float(json.load(f).get('peak') or 0.0)
+            d = json.load(f)
+        _saved_cap0 = d.get('initial_capital')
+        _cur_cap0 = float(getattr(CFG, 'LIVE_TRADING_CAPITAL', 0.0) or CFG.INITIAL_CAPITAL)
+        if _saved_cap0 is not None and float(_saved_cap0) > 0 and _cur_cap0 > 0:
+            if abs(float(_saved_cap0) - _cur_cap0) / max(_cur_cap0, 1e-9) > 0.25:
+                log.warning(
+                    f"[Peak] Capital changed (${float(_saved_cap0):.2f} -> ${_cur_cap0:.2f}) "
+                    f"— resetting stale peak"
+                )
+                return 0.0
+        return float(d.get('peak') or 0.0)
     except Exception:
         return 0.0
 
 
 def _lv_save_peak(mode, peak) -> None:
-    _lv_save_state(_lv_peak_path(mode), {'peak': float(peak), 'ts': time.time()})
+    _cur_cap0 = float(getattr(CFG, 'LIVE_TRADING_CAPITAL', 0.0) or CFG.INITIAL_CAPITAL)
+    _lv_save_state(_lv_peak_path(mode), {
+        'peak': float(peak),
+        'initial_capital': _cur_cap0,
+        'ts': time.time(),
+    })
 
 
 def _lv_exit_precheck(exchange, sym, pos) -> str:
@@ -17145,7 +17204,7 @@ def _lv_exit_precheck(exchange, sym, pos) -> str:
 def _lv_clip_sl(sig, sym='?') -> None:
     # backtest clips SL (and TP, keeping R:R) to max_sl_frac BEFORE sizing; live did it after.
     try:
-        frac = 0.015 * float(_lv_cfg('SL_WIDEN_MULT', 1.0))
+        frac = float(_lv_cfg('MAX_SL_FRAC', 0.015)) * float(_lv_cfg('SL_WIDEN_MULT', 1.0))
         px = float(sig.price)
         d = abs(px - float(sig.sl))
         if px > 0 and d > px * frac:
@@ -17188,7 +17247,7 @@ def _lv_upgrade_adopted(exchange, sym, pos, ad) -> None:
         sd = float(compute_geodesic_stop(entry, ad, fi, CFG))
         if not np.isfinite(sd) or sd <= 0:
             return
-        frac = 0.015 * float(_lv_cfg('SL_WIDEN_MULT', 1.0))
+        frac = float(_lv_cfg('MAX_SL_FRAC', 0.015)) * float(_lv_cfg('SL_WIDEN_MULT', 1.0))
         sd = min(sd, entry * frac)
         td = sd * float(_lv_cfg('TP_MULT', 1.5))
         if pos['action'] == 'BUY':
@@ -17619,19 +17678,14 @@ def _register_reversal_watcher(exchange, sym: str, side: str,
     # [IMMEDIATE TOUCH BYPASS] فكرة المستخدم العبقرية
     # إذا كان السعر الحالي قد تجاوز الهدف بالفعل، انتقل فوراً لانتظار الارتداد
     # ════════════════════════════════════════════════════════════════
-    _orig_sig_close = (
-        float(ad.closes[int(sig.close_idx)])
-        if (ad is not None and 0 <= int(sig.close_idx) < len(ad.closes))
-        else float(sig.price)
-    )
     current_px = float(ad.closes[-1]) if ad is not None else float(sig.price)
     already_touched = False
-    if not getattr(CFG, 'REV_REQUIRE_BETTER_PRICE', True):
-        if sig.action == "BUY" and current_px <= _bt_target:
-            already_touched = True
-        elif sig.action == "SELL" and current_px >= _bt_target:
-            already_touched = True
-
+    
+    if sig.action == "BUY" and current_px <= _bt_target:
+        already_touched = True
+    elif sig.action == "SELL" and current_px >= _bt_target:
+        already_touched = True
+        
     initial_status = "WAITING_BOUNCE" if already_touched else "WAITING_TOUCH"
     initial_touch_k = 0 if already_touched else -1
 
@@ -17663,7 +17717,6 @@ def _register_reversal_watcher(exchange, sym: str, side: str,
         "next_fetch_ts": start_ts + sub_sec + 2.0,
         "sig_ts": str(sig.timestamp),
         "sig_price": float(sig.price),
-        "orig_sig_close": float(_orig_sig_close),
         "sig_sl": float(sig.sl),
         "sig_tp1": float(sig.tp1),
         "orig_sl_dist": float(abs(sig.price - sig.sl)),
@@ -17745,20 +17798,8 @@ def _rev_scan(exchange, sym: str, w: Dict, sub_tf: str, sub_sec: int,
                 w["last_scan_ts"] = ts
                 break
                 
-            # 3. التأكيد (Bounce Confirm) + بوابة السعر الأفضل
+            # 3. التأكيد (Bounce Confirm)
             if np.isfinite(c) and _bar_confirms_bounce(w, c):
-                _p_orig = float(w.get("orig_sig_close") or 0.0)
-                _buf_bp = float(getattr(CFG, "REV_BETTER_PRICE_BUFFER_BPS", 5.0)) * 1e-4
-                _better_ok = True
-                if getattr(CFG, "REV_REQUIRE_BETTER_PRICE", True) and _p_orig > 0:
-                    _better_ok = ((action == "BUY" and c <= _p_orig * (1.0 - _buf_bp))
-                                  or (action == "SELL" and c >= _p_orig * (1.0 + _buf_bp)))
-                if not _better_ok:
-                    log.info(f"[LiveRev] {sym} bounce @ {c:.6f} NOT better than "
-                             f"orig={_p_orig:.6f} — waiting")
-                    w["prev_close"] = c
-                    w["last_scan_ts"] = ts
-                    continue
                 w["status"] = "READY_TO_FILL"
                 w["confirm_k"] = k
                 w["ref_px"] = float(c)
@@ -17924,17 +17965,6 @@ def _rev_advance_filling(exchange, sym: str, w: Dict, open_pos_live: Dict,
     if _rev_beyond_chase(action, px, ref_px, chase):
         w["stop_reason"] = "chase_cap"
         return
-    if getattr(CFG, "REV_REQUIRE_BETTER_PRICE", True):
-        _p_orig_f = float(w.get("orig_sig_close") or 0.0)
-        _buf_f = float(getattr(CFG, "REV_BETTER_PRICE_BUFFER_BPS", 5.0)) * 1e-4
-        if _p_orig_f > 0:
-            _px_ok = ((action == "BUY" and px <= _p_orig_f * (1.0 - _buf_f))
-                      or (action == "SELL" and px >= _p_orig_f * (1.0 + _buf_f)))
-            if not _px_ok:
-                log.info(f"[LiveRev] {sym} live book {px:.6f} worse than "
-                         f"orig={_p_orig_f:.6f} — aborting fill")
-                w["stop_reason"] = "worse_than_orig_price"
-                return
     q = _snap_qty(exchange, sym, remaining)
     if q <= 0:
         _rev_finish(exchange, sym, w, open_pos_live, assets, "qty_below_min")
@@ -19772,6 +19802,242 @@ _atexit4.register(_roe_bt_report)
 # ═══════════════════════════════════════════════════════════════
 
 
+# ════════════════════════════════════════════════════════════════
+# § 18.99  PHASE-1 LIVE HARDENING HELPERS
+# ════════════════════════════════════════════════════════════════
+
+_SYMBOL_MIN_COST_CACHE: Dict[str, Tuple[float, float]] = {}
+_INSTANCE_LOCK_FH = None
+
+
+def _get_symbol_min_limits(exchange, symbol: str, price: float) -> Tuple[float, float]:
+    """
+    Returns (effective_min_notional_usd, min_amount) from exchange market limits.
+    Includes a 2% safety buffer so precision rounding never trips Binance -4164.
+    """
+    cost_min = float(getattr(CFG, 'MIN_NOTIONAL', 5.0))
+    amt_min = 0.0
+    if symbol in _SYMBOL_MIN_COST_CACHE:
+        cost_min, amt_min = _SYMBOL_MIN_COST_CACHE[symbol]
+    elif exchange is not None:
+        try:
+            mkt = exchange.market(symbol)
+            lims = mkt.get('limits') or {}
+            c_min = (lims.get('cost') or {}).get('min')
+            a_min = (lims.get('amount') or {}).get('min')
+            if c_min is not None and float(c_min) > 0:
+                cost_min = max(cost_min, float(c_min))
+            if a_min is not None and float(a_min) > 0:
+                amt_min = float(a_min)
+            _SYMBOL_MIN_COST_CACHE[symbol] = (cost_min, amt_min)
+        except Exception:
+            pass
+    eff_min = max(float(CFG.MIN_NOTIONAL), cost_min, amt_min * max(price, 0.0)) * 1.02
+    return float(eff_min), float(amt_min)
+
+
+def _acquire_instance_lock(mode: str) -> bool:
+    """Prevents launching two live/testnet instances for the same mode."""
+    global _INSTANCE_LOCK_FH
+    lock_path = f"qtt6_{mode}.lock"
+    try:
+        import fcntl
+        fh = open(lock_path, "w")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        _INSTANCE_LOCK_FH = fh
+        return True
+    except ImportError:
+        return True
+    except Exception as e:
+        log.warning(f"[Lock] lock setup warning: {e}")
+        return True
+
+
+def _run_preflight_check(exchange, cfg) -> bool:
+    """Fast pre-flight health check before live/testnet trading."""
+    print("\n" + "═" * 68)
+    print(f"  🛫 QTT Pre-Flight Health Check [{cfg.mode.upper()}]")
+    print("═" * 68)
+    ok_all = True
+
+    # 1. Time sync
+    ts_ok = _check_time_sync(exchange, warn_threshold_s=2.0)
+    print(f"  1. Time Sync (<2s)     : {'✅ OK' if ts_ok else '⚠ DRIFT > 2s'}")
+    if not ts_ok:
+        ok_all = False
+
+    # 2. Balance & API auth
+    cap_avail = float(cfg.LIVE_TRADING_CAPITAL or cfg.INITIAL_CAPITAL)
+    try:
+        bal = exchange.fetch_balance()
+        free_b = float((bal.get('USDT') or {}).get('free') or 0.0)
+        tot_b = float((bal.get('USDT') or {}).get('total') or 0.0)
+        wallet_b = _lv_wallet_usdt(bal, fallback=free_b)
+        print(f"  2. Exchange Balance    : ✅ wallet=${wallet_b:.2f}, free=${free_b:.2f}, total=${tot_b:.2f}")
+        if not cfg.LIVE_TRADING_CAPITAL or cfg.LIVE_TRADING_CAPITAL <= 0:
+            cap_avail = wallet_b
+    except Exception as e:
+        print(f"  2. Exchange Balance    : ❌ FAILED ({e})")
+        return False
+
+    # 3. Markets & MinNotional feasibility for current capital
+    try:
+        exchange.load_markets()
+        syms = scan_top_assets(exchange, min(25, int(cfg.n_assets)))
+        tks = exchange.fetch_tickers(syms[:15])
+        tradable = 0
+        blocked = []
+        est_max_not = cap_avail * float(cfg.LEVERAGE_MIN)
+        for s in syms[:15]:
+            px = float((tks.get(s) or {}).get('last') or 0.0)
+            if px <= 0:
+                continue
+            eff_min, _ = _get_symbol_min_limits(exchange, s, px)
+            if est_max_not >= eff_min:
+                tradable += 1
+            else:
+                blocked.append(f"{s}(min=${eff_min:.1f})")
+        print(f"  3. MinNotional Check   : {tradable}/{len(syms[:15])} top symbols tradable "
+              f"at ${cap_avail:.2f} × {cfg.LEVERAGE_MIN}x = ${est_max_not:.2f}")
+        if blocked:
+            print(f"     Skipped (too large) : {', '.join(blocked[:5])}")
+        if tradable == 0:
+            print("  ❌ WARNING: No symbols tradable at this capital/leverage!")
+            ok_all = False
+    except Exception as e:
+        print(f"  3. Markets Check       : ⚠ {e}")
+
+    # 4. Leverage tiers
+    try:
+        prefetch_all_leverage_tiers(exchange, ["BTC/USDT", "SOL/USDT"])
+        print("  4. Leverage Tiers API  : ✅ OK")
+    except Exception as e:
+        print(f"  4. Leverage Tiers API  : ⚠ {e}")
+
+    # 5. Webhook alert config
+    wh = os.environ.get("QTT_ALERT_WEBHOOK", "").strip()
+    print(f"  5. Alert Webhook       : {'✅ SET' if wh else '⚠ NOT SET (local alerts_<mode>.log only)'}")
+    print("═" * 68 + "\n")
+    return ok_all
+
+
+class _BackgroundRefresher:
+    """
+    Mid-candle background refresher for KMeans models, RuleFilter quantiles,
+    and correlation matrix so candle-close entry windows stay unobstructed.
+    """
+    def __init__(self):
+        self.th = None
+        self.res = None
+        self.last_km_ts = time.time()
+        self.last_rule_ts = time.time()
+
+    def maybe_start(self, cfg, cached_data, assets, cap_live, tf_sec_local) -> None:
+        if not getattr(CFG, 'LIVE_BG_REFRESH_ENABLED', True):
+            return
+        if self.th is not None and self.th.is_alive():
+            return
+        if not cached_data or not assets:
+            return
+
+        now = time.time()
+        # Only run safely away from candle close (at least 5m after open and 5m before close)
+        sec_into_bar = now % max(tf_sec_local, 60)
+        if tf_sec_local >= 1800 and (sec_into_bar < 300 or sec_into_bar > tf_sec_local - 300):
+            return
+
+        km_due = (now - self.last_km_ts) >= float(getattr(CFG, 'LIVE_KM_CACHE_HOURS', 12.0)) * 1800.0
+        rule_due = CFG.RULE_FILTER_ENABLED and (
+            (now - self.last_rule_ts) >= float(getattr(CFG, 'LIVE_RULE_REFRESH_HOURS', 12.0)) * 3600.0
+        )
+        if not (km_due or rule_due):
+            return
+
+        snap_dfs = {s: df.copy() for s, df in cached_data.items() if df is not None and len(df) >= 200}
+        snap_assets = dict(assets)
+        cap_snap = float(cap_live)
+
+        def _job():
+            out = {'km': {}, 'rule': None, 'corr': None, 'km_done': False, 'rule_done': False}
+            try:
+                if km_due:
+                    for _s, _df in snap_dfs.items():
+                        try:
+                            _ad = process_asset(_s, _df, current_capital=cap_snap)
+                            if _ad is not None and getattr(_ad, 'km', None) is not None:
+                                out['km'][_s] = {'km': _ad.km, 'k': int(_ad.dynamic_k), 'ts': time.time()}
+                                snap_assets[_s] = _ad
+                        except Exception:
+                            pass
+                    out['km_done'] = True
+                if rule_due and snap_assets:
+                    # Compute fresh rule quantiles locally without mutating global mid-run
+                    rvol24_v, dh_v, tfs_v, rp_v = [], [], [], []
+                    for _s, _ad in snap_assets.items():
+                        try:
+                            closes = _ad.closes
+                            n = len(closes)
+                            _end = min(n, int(getattr(_ad, 'feat_start', 0)) + int(getattr(_ad, 'train_end', n)))
+                            for ci in range(100, _end, 10):
+                                w = closes[ci-100: ci+1]
+                                rvol24_v.append(float(np.std(np.diff(np.log(np.maximum(w, 1e-12))))))
+                                h20 = float(np.max(_ad.highs[ci-20: ci+1]))
+                                dh_v.append((float(closes[ci]) - h20) / float(closes[ci]))
+                                sigs_20 = [np.sign(closes[ci-k] - closes[ci-k-60]) for k in range(20) if ci-k >= 60]
+                                if len(sigs_20) >= 5:
+                                    tfs_v.append(float(np.std(sigs_20)))
+                                l20 = float(np.min(_ad.lows[ci-20: ci+1]))
+                                rp_v.append((float(closes[ci]) - l20) / (h20 - l20 + 1e-12))
+                        except Exception:
+                            continue
+                    if rvol24_v:
+                        out['rule'] = {
+                            'rvol24': (float(np.quantile(rvol24_v, CFG.RULE_REJECT_RVOL24_PCT)), None),
+                            'dist_high': (None, float(np.quantile(dh_v, CFG.RULE_REJECT_DIST_HIGH_PCT))),
+                            'tf_std': (None, float(np.quantile(tfs_v, CFG.RULE_REJECT_TF_STD_PCT))) if tfs_v else (None, 0.0),
+                            'range_pos': (None, float(np.quantile(rp_v, CFG.RULE_REJECT_RANGE_POS_PCT))),
+                        }
+                        out['rule_done'] = True
+                if km_due and snap_assets:
+                    out['corr'] = precompute_correlations(snap_assets)
+                self.res = out
+            except Exception as e:
+                log.debug(f"[BG-Refresh] job failed: {e}")
+
+        self.th = _th2.Thread(target=_job, daemon=True, name="bg-km-rule-refresh")
+        self.th.start()
+        log.info("🔄 [BG-Refresh] Mid-candle KMeans/Rule refresh started in background")
+
+    def poll(self, corr_cache: Dict) -> None:
+        if self.th is None or self.th.is_alive():
+            return
+        self.th = None
+        out = self.res
+        self.res = None
+        if not out:
+            return
+        if out.get('km_done') and out.get('km'):
+            _LIVE_KM_CACHE.update(out['km'])
+            self.last_km_ts = time.time()
+            log.info(f"[BG-Refresh] Updated KMeans models for {len(out['km'])} symbols")
+        if out.get('rule_done') and out.get('rule'):
+            _RULE_THRESHOLDS.update(out['rule'])
+            self.last_rule_ts = time.time()
+            log.info("[BG-Refresh] Refreshed RuleFilter thresholds")
+        if out.get('corr'):
+            corr_cache.clear()
+            corr_cache.update(out['corr'])
+
+
+_BG_REFRESH = _BackgroundRefresher()
+
+
 def run_live(cfg, exchange):
     """
     محرك التداول الحي والـ Testnet عالي التردد (HFT):
@@ -20093,6 +20359,18 @@ def run_live(cfg, exchange):
                 except Exception as e:
                     log.warning(f"[ReconcileMeta] failed: {e}")
                 run_live._last_meta_reconcile = time.time()
+
+            # ══ [PHASE-1] Mid-candle background KMeans & RuleFilter refresh ══
+            try:
+                _BG_REFRESH.poll(corr_cache)
+                if 'assets' in dir() and assets:
+                    _BG_REFRESH.maybe_start(
+                        cfg, cached_data, assets,
+                        cap_live if 'cap_live' in dir() else cfg.INITIAL_CAPITAL,
+                        CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 3600,
+                    )
+            except Exception as _bge:
+                log.debug(f"[BG-Refresh] poll failed: {_bge}")
 
             # تحديث دوري لقائمة الأزواج لتجنب جمود السيولة
             # [REV-FIX v2] background refresh + atomic swap (no multi-minute blackout)
@@ -21049,16 +21327,19 @@ def run_live(cfg, exchange):
                 try:
                     s = 'sell' if pos['action'] == 'BUY' else 'buy'
 
-                    # [APEX-PARITY] Apex/Topo-Div urgent when enabled
+                    # [APEX & MAXHOLD PARITY] Marketable exits when enabled
                     _apex_urgent_lv = bool(getattr(
                         CFG, 'PO_EXIT_APEX_URGENT', True))
+                    _maxhold_urgent_lv = bool(getattr(
+                        CFG, 'PO_EXIT_MAXHOLD_URGENT', True))
                     _urgent = (
                         'Emergency' in rsn
                         or 'Hard TP' in rsn
-                        or 'BEEsc-breakeven' in rsn   # ← NEW
+                        or 'BEEsc-breakeven' in rsn
                         or 'LiqProximity' in rsn
                         or (_apex_urgent_lv and (
                             ('Apex' in rsn) or ('Topo-Div' in rsn)))
+                        or (_maxhold_urgent_lv and ('MaxHold' in rsn))
                     )
 
                     _exit_ok = False
@@ -21087,11 +21368,16 @@ def run_live(cfg, exchange):
                             if _urgent
                             else int(CFG.PO_EXIT_MAX_WAIT_S)
                         )
-                        # [APEX-PARITY + SL-SAFETY] Market fallback for Apex/Topo-Div & Emergency SL
+                        # [APEX + MAXHOLD + SL SAFETY] Market fallback for urgent marketable exits
                         _apex_fallback = (
                             bool(getattr(CFG,
                                 'PO_EXIT_APEX_MARKET_FALLBACK', True))
                             and (('Apex' in rsn) or ('Topo-Div' in rsn))
+                        )
+                        _maxhold_fallback = (
+                            bool(getattr(CFG,
+                                'PO_EXIT_MAXHOLD_MARKET_FALLBACK', True))
+                            and ('MaxHold' in rsn)
                         )
                         _sl_fallback = (
                             bool(getattr(CFG, 'PO_EXIT_FALLBACK_MARKET', True))
@@ -21100,19 +21386,37 @@ def run_live(cfg, exchange):
                         result = execute_post_only(
                             exchange, sym, s, pos['qty'],
                             max_wait_s=_wait,
-                            fallback_market=(_apex_fallback or _sl_fallback),
+                            fallback_market=(_apex_fallback or _maxhold_fallback or _sl_fallback),
                             cross_spread=_cross,
                             reduce_only=True,
                         )
 
                         if not result['filled_qty'] or result['filled_qty'] <= 0:
-                            log.warning(
-                                f"⚠️ [Exit] {sym} no fill "
-                                f"({result['reason']}) — position stays, "
-                                f"protective orders INTACT on exchange"
-                            )
-                            # NO cancel. NO restore. Orders were never touched.
-                            continue
+                            if 'Emergency SL' in rsn:
+                                pos['_sl_unfilled_cnt'] = int(pos.get('_sl_unfilled_cnt', 0)) + 1
+                                if pos['_sl_unfilled_cnt'] >= 2:
+                                    log.critical(
+                                        f"🚨 [SL-Gap-Escalation] {sym} unfilled twice — "
+                                        f"forcing market close"
+                                    )
+                                    try:
+                                        _o_em = exchange.create_order(
+                                            sym, 'market', s, pos['qty'], None,
+                                            params={'reduceOnly': True},
+                                        )
+                                        _v_em = verify_fill(exchange, _o_em['id'], sym, timeout_s=2.0)
+                                        exec_price = _v_em['avg_price'] if _v_em and _v_em['filled'] else price
+                                        exit_reason = f"{rsn} (gap_market_escalation)"
+                                        _exit_ok = True
+                                    except Exception as _em_e:
+                                        log.error(f"[SL-Gap-Escalation] {sym} failed: {_em_e}")
+                            if not _exit_ok:
+                                log.warning(
+                                    f"⚠️ [Exit] {sym} no fill "
+                                    f"({result['reason']}) — position stays, "
+                                    f"protective orders INTACT on exchange"
+                                )
+                                continue
                         exec_price = result['avg_price']
                         exit_reason = f"{rsn} ({result['reason']})"
                         _exit_ok = True
@@ -21563,7 +21867,6 @@ def run_live(cfg, exchange):
                     # ══ [PARITY-PATCH v1] Direction/momentum drift guard ══
                     if (getattr(CFG, 'PARITY_STRICT_BACKTEST', True)
                             and getattr(CFG, 'LIVE_ENTRY_MARKETABLE', True)
-                            and not getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False)
                             and len(ad.closes) >= 2):
                         _sv_ok, _sv_rsn = signal_still_valid(
                             ad, sig, len(ad.closes) - 1, max_age_bars=2
@@ -21714,15 +22017,40 @@ def run_live(cfg, exchange):
                         continue
 
                     max_notional = min(cap_live, float(_LV_STATE.get('free', cap_live))) * dynamic_leverage
-                    qty_leverage_based = max_notional / lmt
+                    _eff_min_not, _ = _get_symbol_min_limits(exchange, sym, lmt)
+                    if max_notional < _eff_min_not:
+                        log.info(
+                            f"[MinNotional] {sym} skip: max_notional=${max_notional:.2f} "
+                            f"< exchange_min=${_eff_min_not:.2f}"
+                        )
+                        continue
 
+                    qty_leverage_based = max_notional / lmt
                     qty = min(qty_risk_based, qty_leverage_based)
 
                     # ══ [NOTIONAL CAP] ══
                     qty = cap_notional(qty, lmt)
 
-                    if qty * lmt < cfg.MIN_NOTIONAL:
-                        continue
+                    if qty * lmt < _eff_min_not:
+                        _rec_ok_lv = False
+                        if getattr(CFG, 'LIVE_RECOVERY_FLOOR_ENABLED', True) and max_notional >= _eff_min_not:
+                            _rec_q = _eff_min_not / lmt
+                            _rec_risk_lv = _rec_q * delta
+                            _max_rec_risk = equity_base * float(getattr(CFG, 'LIVE_RECOVERY_MAX_RISK_FRAC', 0.08))
+                            if _rec_risk_lv <= _max_rec_risk:
+                                qty = _rec_q
+                                risk_frac = _rec_risk_lv / max(equity_base, 1e-9)
+                                _rec_ok_lv = True
+                                log.info(
+                                    f"[RecoverySize] {sym} bumped notional to ${_eff_min_not:.2f} "
+                                    f"(risk={risk_frac*100:.2f}% <= {CFG.LIVE_RECOVERY_MAX_RISK_FRAC*100:.1f}%)"
+                                )
+                        if not _rec_ok_lv:
+                            log.info(
+                                f"[MinNotional] {sym} skip: notional=${qty*lmt:.2f} < "
+                                f"min=${_eff_min_not:.2f}"
+                            )
+                            continue
 
                     # Store effective risk for heat tracking
                     sig.dynamic_risk = float(risk_frac)
@@ -22562,14 +22890,16 @@ def main():
                    help="[Parity] Allow live to cascade into next signals of same bar")
     p.add_argument("--live-signal-max-age-s", type=float, default=None,
                    help="[Parity] Max age in seconds after bar close to accept live signal")
-    p.add_argument("--rev-dip-sigma", type=float, default=None,
-                   help="[RevBetter] Target dip in sigma_bar units (default 1.0)")
-    p.add_argument("--rev-dip-atr-mult", type=float, default=None,
-                   help="[RevBetter] Min target dip in ATR units (default 0.25)")
-    p.add_argument("--rev-better-bps", type=float, default=None,
-                   help="[RevBetter] Min bps improvement over original signal close (default 5.0)")
-    p.add_argument("--no-rev-better-price", action="store_true",
-                   help="[RevBetter] Disable better-than-signal-close gate")
+    p.add_argument("--preflight", action="store_true",
+                   help="[Phase-1] Run pre-flight API/balance/MinNotional diagnostics and exit")
+    p.add_argument("--reset-state", action="store_true",
+                   help="[Phase-1] Reset peak/consumed/meta state files for current mode")
+    p.add_argument("--km-cache-hours", type=float, default=None,
+                   help="[Phase-1] KMeans model reuse hours in live (default: 12.0)")
+    p.add_argument("--maker-clamp-bps", type=float, default=None,
+                   help="[Phase-1] Max bps clamp to best_bid/ask for GTX -5022 guard (default: 15.0)")
+    p.add_argument("--no-recovery-floor", action="store_true",
+                   help="[Phase-1] Disable small-account recovery min-notional floor")
     args = p.parse_args()
 
     # ══ [MFAL] CLI wiring ══
@@ -22854,6 +23184,25 @@ def main():
         CFG.LIVE_ENTRY_MARKETABLE = (args.entry_exec == "marketable")
     if getattr(args, "live_signal_max_age_s", None) is not None:
         CFG.LIVE_SIGNAL_MAX_AGE_S = float(args.live_signal_max_age_s)
+    if getattr(args, "km_cache_hours", None) is not None:
+        CFG.LIVE_KM_CACHE_HOURS = float(args.km_cache_hours)
+    if getattr(args, "maker_clamp_bps", None) is not None:
+        CFG.LIVE_MAKER_CLAMP_MAX_BPS = float(args.maker_clamp_bps)
+    if getattr(args, "no_recovery_floor", False):
+        CFG.LIVE_RECOVERY_FLOOR_ENABLED = False
+    if getattr(args, "reset_state", False):
+        for _sf in (
+            f"live_peak_{CFG.mode}.json",
+            f"live_consumed_signals_{CFG.mode}.json",
+            f"pending_orders_{CFG.mode}.json",
+            f"symbol_meta_{CFG.mode}.json",
+        ):
+            if os.path.exists(_sf):
+                try:
+                    os.remove(_sf)
+                    log.info(f"[ResetState] removed {_sf}")
+                except Exception as _re:
+                    log.warning(f"[ResetState] failed {_sf}: {_re}")
     log.info(f"[Parity] strict={CFG.PARITY_STRICT_BACKTEST} "
              f"entry_exec={'marketable' if CFG.LIVE_ENTRY_MARKETABLE else 'maker'} "
              f"single_pass_bar={CFG.LIVE_SINGLE_PASS_PER_BAR}")
@@ -22977,30 +23326,13 @@ def main():
                      f"fallback={CFG.REV_ROE_FALLBACK} abort_kappa={CFG.REV_ABORT_KAPPA} "
                      f"max_symbols={CFG.REV_ROE_MAX_SYMBOLS or CFG.MAX_CONCURRENT_ASSETS}  "
                      f"NOTE: unconfirmed touches are flattened - see roe_stats_<mode>.csv")
-    if getattr(args, "rev_dip_sigma", None) is not None:
-        CFG.REV_DIP_SIGMA = float(args.rev_dip_sigma)
-    if getattr(args, "rev_dip_atr_mult", None) is not None:
-        CFG.REV_DIP_MIN_ATR_MULT = float(args.rev_dip_atr_mult)
-    if getattr(args, "rev_better_bps", None) is not None:
-        CFG.REV_BETTER_PRICE_BUFFER_BPS = float(args.rev_better_bps)
-    if getattr(args, "no_rev_better_price", False):
-        CFG.REV_REQUIRE_BETTER_PRICE = False
-
     if CFG.REVERSAL_CONFIRM_ENABLED:
-        if getattr(args, "reversal_fill", None) is None:
-            CFG.REVERSAL_FILL_AT = "close"
-        if not getattr(args, "no_rev_subbar_entry", False):
-            CFG.REV_SUBBAR_ENTRY_ENABLED = True
-            CFG.REV_SUBBAR_ENTRY_MARKETABLE = True
         log.info(f"[Reversal] ENABLED "
                  f"touch={CFG.REVERSAL_TOUCH_SUBBARS}sb "
                  f"bounce={CFG.REVERSAL_BOUNCE_SUBBARS}sb "
                  f"max={CFG.REVERSAL_MAX_HOURS}h "
                  f"mode={CFG.REVERSAL_CONFIRM_MODE} "
-                 f"fill={CFG.REVERSAL_FILL_AT} "
-                 f"dip_sigma={CFG.REV_DIP_SIGMA} "
-                 f"better_gate={CFG.REV_REQUIRE_BETTER_PRICE}"
-                 f"({CFG.REV_BETTER_PRICE_BUFFER_BPS:.1f}bps)")
+                 f"fill={CFG.REVERSAL_FILL_AT}")
 
     if getattr(args, "confirm_entry", False):
         CFG.CONFIRM_ENTRY_ENABLED = True
@@ -23170,11 +23502,11 @@ def main():
                     "(NOT recommended: live may fail to exit Apex)")
     else:
         log.info(
-            f"[Apex-Parity] ENABLED | urgent="
-            f"{CFG.PO_EXIT_APEX_URGENT} "
-            f"market_fallback={CFG.PO_EXIT_APEX_MARKET_FALLBACK} "
-            f"(Apex/Topo-Div → taker exits in backtest, "
-            f"marketable+fallback in live)"
+            f"[Exit-Parity] Apex={CFG.PO_EXIT_APEX_URGENT} "
+            f"MaxHold={CFG.PO_EXIT_MAXHOLD_URGENT} "
+            f"cross_buf={CFG.PO_EXIT_CROSS_BUFFER_BPS:.1f}bps "
+            f"fallback=(apex:{CFG.PO_EXIT_APEX_MARKET_FALLBACK}, "
+            f"maxhold:{CFG.PO_EXIT_MAXHOLD_MARKET_FALLBACK})"
         )
 
     # ══ [OppTP] Opposite-Signal Adaptive TP ══
@@ -23372,7 +23704,15 @@ def main():
 
     if CFG.mode == "testnet":
         # تم تحديث الدالة لتدعم خوادم Demo Trading الجديدة الخاصة بـ Binance
-        exchange.enable_demo_trading(True) 
+        exchange.enable_demo_trading(True)
+
+    if getattr(args, "preflight", False):
+        _run_preflight_check(exchange, CFG)
+        return
+
+    if not _acquire_instance_lock(CFG.mode):
+        log.error(f"[Lock] Another QTT instance is already running in mode={CFG.mode}! Exiting.")
+        return
 
     run_live(CFG, exchange)
 
