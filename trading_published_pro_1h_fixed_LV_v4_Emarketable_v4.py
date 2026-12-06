@@ -1,4 +1,5 @@
-# ═══ [LIVE-ONLY-PARITY-V1-APPLIED] ═══
+# ═══ [STRIDED-4H-V1-APPLIED] ═══
+# ═══ [PARITY-PATCH-V1-APPLIED] ═══
 # ═══ [REV-SUBBAR-ENTRY-APPLIED] ═══
 # ═══ [DOTENV-APPLIED] ═══
 # [RESCUE-EXIT-APPLIED]
@@ -587,7 +588,7 @@ class Config:
     #   2.0 → recommended starting point
     #   2.5 → aggressive widening (fewer SL hits, larger drawdowns)
     SL_WIDEN_MULT: float = 1.5
-    MAX_SL_FRAC = 0.01
+    MAX_SL_FRAC = 1.0
 
     # ══ [ADAPTIVE FIX #3] Tick-based penetration ══
     # WIF has 0.254 ticks/bps → 1 bps < 1 tick → orders can't fill properly.
@@ -1103,10 +1104,14 @@ class Config:
     # زيادة القيمة → حماية أكثر، لكن احتمال فقدان الصفقات في انزلاق سريع
     # تخفيض القيمة → ملء أسرع، لكن حماية أقل
     ENTRY_MARKETABLE_BUFFER_BPS: float = 150.0
-    # ══ [LIVE-ONLY PARITY] ══
-    LIVE_ENTRY_MARKETABLE: bool = False     # False = GTX Maker (matches original backtest)
+    # ══ [PARITY-PATCH v1] Backtest ↔ Live strict alignment ══
+    LIVE_ENTRY_MARKETABLE: bool = True      # True=Marketable Taker, False=Pure GTX Maker
     LIVE_SINGLE_PASS_PER_BAR: bool = True   # Prevent cascading into B/C/D after A closes
     LIVE_SIGNAL_MAX_AGE_S: float = 0.0      # 0 = auto (PO_MAX_WAIT_S or 300s)
+    PARITY_STRICT_BACKTEST: bool = True     # Fix entry-bar skip, BEEsc lookahead & filter leakage
+    # ══ [STRIDED-4H] 4-Phase Strided 4h Streams on 1h Data ══
+    STRIDED_4H_ENABLED: bool = True         # Active when --timeframe 4h
+    STRIDED_4H_COOLDOWN_HOURS: float = 4.0  # Cross-phase symbol re-entry cooldown (hours)
 
 CFG = Config()
 
@@ -3353,6 +3358,7 @@ class Signal:
     # ══ [MFAL] Signal-time feature vector for Quality factor ══
     mfal_x: Optional[np.ndarray] = None
     mfal_p_act: float = 0.0
+    phase: int = 0
 
 @dataclass
 class Trade:
@@ -3382,6 +3388,9 @@ class OpenPosition:
     partial_taken: bool = False      # [FIX 4]
     partial_pnl: float = 0.0         # [FIX 4] accumulated partial profit
     _signal_sl_above_beesc: bool = False   # [Signal-SL] BEEsc disabled flag
+    entry_is_taker: bool = False     # [PARITY-PATCH v1]
+    phase: int = 0                   # [STRIDED-4H]
+    sub_cursor: int = 0              # [STRIDED-4H] sub-bar cursor inside current_ci+1
 
 
 # ════════════════════════════════════════════════════════════════
@@ -4111,7 +4120,7 @@ def compute_dynamic_leverage(capital, cfg, symbol=None):
     [ccxt 4.x FIX] When `symbol` is given, snaps to that symbol's
     actual valid tiers (prevents -4028).
     """
-    # [FIX-C6] Keep C0 anchored to INITIAL_CAPITAL when live_capital=0
+    # [FIX-C6 / PARITY-PATCH v1] Keep C0 anchored to INITIAL_CAPITAL when live_capital=0
     _mode_c6 = str(getattr(cfg, 'mode', 'backtest')).lower()
     if _mode_c6 in ('live', 'testnet'):
         _fixed_c6 = float(getattr(cfg, 'LIVE_TRADING_CAPITAL', 0.0))
@@ -5938,8 +5947,10 @@ def build_signals(assets, mode="backtest"):
                 gf = getattr(_ad, 'gauge_force', None)
                 if gf is None or len(gf) == 0:
                     continue
-                # استخدام جزء الاختبار فقط (لا تدريب)
-                _valid = gf[_ad.train_end:]
+                # [PARITY-PATCH v1] Train-slice only (no future test leakage)
+                _valid = (gf[:_ad.train_end]
+                          if getattr(CFG, 'PARITY_STRICT_BACKTEST', True)
+                          else gf[_ad.train_end:])
                 _valid = _valid[_valid > 0]
                 if len(_valid) > 0:
                     _gauge_pool.extend(_valid.tolist())
@@ -6014,8 +6025,8 @@ def build_signals(assets, mode="backtest"):
             P_activation = np.exp(-fric_val / (force_mag * T_info))
             
             # لا ندخل إلا إذا كان احتمال التفاعل والتغلب على الاحتكاك الحراري أكبر من 35%
-            if P_activation < 0.35:
-                continue
+#            if P_activation < 0.35:
+#                continue
 
             # ══ [ABLATION-1] Direction from mean-reversion in σ units ══
             _z_win = ad.closes[max(0, ci - CFG.N): ci]
@@ -7138,47 +7149,76 @@ def precompute_entry_fills(assets, signals, max_wait_bars, pen_bps,
                 result[sig_i] = ('S1', int(_rev_main), float(_rev_px))
                 continue
 
-            # ── Stage 1 ──
-            # [PARITY-FIX] Fill criterion now matches live exactly:
-            #   Live places the order at `base × (1 ∓ pen)` and the exchange
-            #   fills it when the market reaches that price.
-            #   Backtest previously required an EXTRA penetration
-            #   (need_low = target × (1 - pen)) → ~half the fills of live.
-            #   Now: fill when market simply touches the target.
-            stage1_fill = None
-            for bar in range(first_bar, stage1_last):
-                if (time_decay_enabled and ref_px > 0 and base_dip > 0):
-                    bars_elapsed = bar - sig.close_idx
-                    if bars_elapsed > int(time_decay_bars[2]):
-                        mult = float(time_decay_mults[2])
-                    elif bars_elapsed > int(time_decay_bars[1]):
-                        mult = float(time_decay_mults[1])
-                    elif bars_elapsed > int(time_decay_bars[0]):
-                        mult = float(time_decay_mults[0])
-                    else:
-                        mult = 1.0
-                    eff_dip = base_dip * mult
-                    eff_target = (ref_px - eff_dip) if sig.action == "BUY" \
-                                 else (ref_px + eff_dip)
-                else:
-                    eff_target = target0
+            # ══ [PARITY-PATCH v1] Marketable entry at bar-close ══
+            if (getattr(CFG, 'PARITY_STRICT_BACKTEST', True)
+                    and getattr(CFG, 'LIVE_ENTRY_MARKETABLE', True)
+                    and not getattr(CFG, 'CONFIRM_ENTRY_ENABLED', False)):
+                if first_bar < n_bars:
+                    _mk_px = float(ad.closes[sig.close_idx])
+                    if _mk_px > 0:
+                        result[sig_i] = ('S1', int(first_bar), float(_mk_px))
+                        continue
+                result[sig_i] = None
+                continue
 
-                if sig.action == "BUY":
-                    # Live semantics: order sits AT eff_target; fills when
-                    # market price reaches it (low ≤ eff_target).
-                    if ad.lows[bar] <= eff_target:
-                        fill_px = eff_target if use_time_decay_price \
-                                  else target0
-                        stage1_fill = (bar, fill_px)
+            # ── Stage 1 ──
+            stage1_fill = None
+            if (getattr(CFG, 'PARITY_STRICT_BACKTEST', True)
+                    and not getattr(CFG, 'LIVE_ENTRY_MARKETABLE', True)
+                    and float(getattr(CFG, 'PO_MAX_WAIT_S', 0.0) or 0.0) > 0.0
+                    and ad.sub_lows is not None and ad.sub_highs is not None
+                    and ad.sub_per_main >= 2 and first_bar < n_bars):
+                _tf_s_b = CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 3600
+                _sub_s_b = max(1, int(_tf_s_b // max(int(ad.sub_per_main), 1)))
+                _n_sub_w = max(1, int(np.ceil(float(CFG.PO_MAX_WAIT_S) / _sub_s_b)))
+                _sub_cnt = 0
+                for bar in range(first_bar, stage1_last):
+                    for _j in range(ad.sub_per_main):
+                        if _sub_cnt >= _n_sub_w:
+                            break
+                        _sub_cnt += 1
+                        _sh = ad.sub_highs[bar, _j]
+                        _sl = ad.sub_lows[bar, _j]
+                        if not (np.isfinite(_sh) and np.isfinite(_sl)):
+                            continue
+                        if sig.action == "BUY" and _sl <= target0:
+                            stage1_fill = (bar, target0)
+                            break
+                        if sig.action == "SELL" and _sh >= target0:
+                            stage1_fill = (bar, target0)
+                            break
+                    if stage1_fill is not None or _sub_cnt >= _n_sub_w:
                         break
-                else:
-                    # Live semantics: order sits AT eff_target; fills when
-                    # market price reaches it (high ≥ eff_target).
-                    if ad.highs[bar] >= eff_target:
-                        fill_px = eff_target if use_time_decay_price \
-                                  else target0
-                        stage1_fill = (bar, fill_px)
-                        break
+            else:
+                for bar in range(first_bar, stage1_last):
+                    if (time_decay_enabled and ref_px > 0 and base_dip > 0):
+                        bars_elapsed = bar - sig.close_idx
+                        if bars_elapsed > int(time_decay_bars[2]):
+                            mult = float(time_decay_mults[2])
+                        elif bars_elapsed > int(time_decay_bars[1]):
+                            mult = float(time_decay_mults[1])
+                        elif bars_elapsed > int(time_decay_bars[0]):
+                            mult = float(time_decay_mults[0])
+                        else:
+                            mult = 1.0
+                        eff_dip = base_dip * mult
+                        eff_target = (ref_px - eff_dip) if sig.action == "BUY" \
+                                     else (ref_px + eff_dip)
+                    else:
+                        eff_target = target0
+
+                    if sig.action == "BUY":
+                        if ad.lows[bar] <= eff_target:
+                            fill_px = eff_target if use_time_decay_price \
+                                      else target0
+                            stage1_fill = (bar, fill_px)
+                            break
+                    else:
+                        if ad.highs[bar] >= eff_target:
+                            fill_px = eff_target if use_time_decay_price \
+                                      else target0
+                            stage1_fill = (bar, fill_px)
+                            break
 
             if stage1_fill is not None:
                 result[sig_i] = ('S1', stage1_fill[0], stage1_fill[1])
@@ -7504,165 +7544,166 @@ def _advance(pos, ad, to_ci, partial_cb=None, opp_by_sym_ci=None):
         p = ad.closes[cidx]
         fi = cidx - ad.feat_start
 
-        # ══ [BEEsc-FIX] Price Trigger — يجمع sig_opp من نفس الشمعة ══
-        if (getattr(CFG, 'BREAKEVEN_ESCAPE_ENABLED', False)
-                and not getattr(pos, '_be_esc_done', False)
-                and not getattr(pos, '_signal_sl_above_beesc', False)
-                and pos.sl_dist_initial > 0):
-            # ابحث عن إشارة معاكسة صدرت في نفس الشمعة (إن وجدت)
-            _sig_opp_here = None
-            if (getattr(CFG, 'BREAKEVEN_ESCAPE_SIGNAL_ENABLED', True)
-                    and opp_by_sym_ci is not None):
-                try:
-                    for _c_opp in opp_by_sym_ci.get((sig.symbol, cidx), []):
-                        if _c_opp.action != sig.action:
-                            _sig_opp_here = _c_opp
-                            break
-                except Exception:
-                    pass
-            _be_trig, _be_rsn = _should_breakeven_escape(
-                ad, cidx, float(p), sig.action,
-                pos.entry_px, pos.sl_dist_initial,
-                sig_opp=_sig_opp_here,
-                pos=pos,
-            )
-            if _be_trig:
-                _tp_new_be = _apply_breakeven_escape(
-                    sig.action, pos.entry_px, pos.sl_dist_initial,
-                    float(sig.tp1),
-                    bool(getattr(pos, 'partial_taken', False))
+        if not getattr(CFG, 'PARITY_STRICT_BACKTEST', True):
+            # ══ [BEEsc-FIX] Price Trigger — يجمع sig_opp من نفس الشمعة ══
+            if (getattr(CFG, 'BREAKEVEN_ESCAPE_ENABLED', False)
+                    and not getattr(pos, '_be_esc_done', False)
+                    and not getattr(pos, '_signal_sl_above_beesc', False)
+                    and pos.sl_dist_initial > 0):
+                # ابحث عن إشارة معاكسة صدرت في نفس الشمعة (إن وجدت)
+                _sig_opp_here = None
+                if (getattr(CFG, 'BREAKEVEN_ESCAPE_SIGNAL_ENABLED', True)
+                        and opp_by_sym_ci is not None):
+                    try:
+                        for _c_opp in opp_by_sym_ci.get((sig.symbol, cidx), []):
+                            if _c_opp.action != sig.action:
+                                _sig_opp_here = _c_opp
+                                break
+                    except Exception:
+                        pass
+                _be_trig, _be_rsn = _should_breakeven_escape(
+                    ad, cidx, float(p), sig.action,
+                    pos.entry_px, pos.sl_dist_initial,
+                    sig_opp=_sig_opp_here,
+                    pos=pos,
                 )
-                if _tp_new_be is not None:
-                    _tp_old_be = float(sig.tp1)
-                    sig.tp1 = _tp_new_be
-                    pos._be_esc_done = True
-                    pos._be_orig_tp1 = _tp_old_be
-                    if sig.action == "BUY":
-                        pos._be_low = float(p)
-                    else:
-                        pos._be_high = float(p)
-                    #log.info(
-                    #    f"[BEEsc-BT] {sig.symbol} {sig.action} "
-                    #    f"TP {_tp_old_be:.6f} → {_tp_new_be:.6f} "
-                    #    f"({_be_rsn})"
-                    #)
-
-        # ══ [BEEsc-CANCEL] track extremes + cancel on strong bounce ══
-        # [BEEsc-Cancel-Close] Optional close-only (no wick)
-        # [BEEsc-Cancel-SR] Optional S/R intact check
-        # [BEEsc-Cancel-USE-HIGH] كشف الارتداد بـ high/low بدل close
-        #   — يمنع race condition حيث close منخفض يخفي ارتداداً حقيقياً
-        if (getattr(pos, '_be_esc_done', False)
-                and not getattr(pos, '_be_cancelled', False)
-                and float(getattr(CFG, 'BREAKEVEN_ESCAPE_CANCEL_KAPPA', 0.0)) > 0
-                and hasattr(pos, '_be_orig_tp1')):
-            try:
-                _be_use_close = bool(getattr(
-                    CFG, 'BREAKEVEN_ESCAPE_CANCEL_CLOSE_ONLY', False))
-                _be_sr_check = bool(getattr(
-                    CFG, 'BREAKEVEN_ESCAPE_CANCEL_SR_CHECK', False))
-                _use_high_for_bounce = bool(getattr(
-                    CFG, 'BREAKEVEN_ESCAPE_CANCEL_USE_HIGH', True))
-                _be_sr_ok = True
-
-                # ── [SR check] هل الدعم/المقاومة لا يزال سليماً؟ ──
-                if _be_sr_check:
-                    _be_lb = int(getattr(
-                        CFG, 'BREAKEVEN_ESCAPE_CANCEL_SR_LOOKBACK', 60))
-                    _be_swing = _find_recent_swing(
-                        ad, max(0, cidx - _be_lb), cidx, sig.action)
-                    if _be_swing is not None:
-                        _be_close_now = float(ad.closes[cidx])
-                        if (sig.action == 'BUY'
-                                and _be_close_now < _be_swing):
-                            _be_sr_ok = False
-                            log.debug(
-                                f"[BEEsc-Cancel-SR] {sig.symbol} "
-                                f"BUY skip: support broken "
-                                f"close={_be_close_now:.6f}<"
-                                f"swing={_be_swing:.6f}")
-                        elif (sig.action == 'SELL'
-                                and _be_close_now > _be_swing):
-                            _be_sr_ok = False
-                            log.debug(
-                                f"[BEEsc-Cancel-SR] {sig.symbol} "
-                                f"SELL skip: resistance broken "
-                                f"close={_be_close_now:.6f}>"
-                                f"swing={_be_swing:.6f}")
-
-                # ── [Bounce check] ارتداد كافٍ من القاع/القمة؟ ──
-                if _be_sr_ok:
-                    _sigma_c = (float(ad.E_therm[fi])
-                                if 0 <= fi < len(ad.E_therm) else 0.01)
-                    if not np.isfinite(_sigma_c) or _sigma_c <= 1e-9:
-                        _sigma_c = 0.01
-                    _kappa_c = float(CFG.BREAKEVEN_ESCAPE_CANCEL_KAPPA)
-                    _thr_c = _kappa_c * _sigma_c * pos.entry_px
-
-                    if sig.action == "BUY":
-                        # ① تحديث القاع الأدنى المُسجَّل
-                        _low_src = (float(ad.closes[cidx]) if _be_use_close
-                                    else float(ad.lows[cidx]))
-                        _low_c = min(
-                            float(getattr(pos, '_be_low', pos.entry_px)),
-                            _low_src,
-                        )
-                        pos._be_low = _low_c
-
-                        # ② مصدر الارتداد: high (افتراضي) أو close
-                        if _be_use_close:
-                            _bounce_src = float(ad.closes[cidx])
-                        elif _use_high_for_bounce:
-                            _bounce_src = float(ad.highs[cidx])
+                if _be_trig:
+                    _tp_new_be = _apply_breakeven_escape(
+                        sig.action, pos.entry_px, pos.sl_dist_initial,
+                        float(sig.tp1),
+                        bool(getattr(pos, 'partial_taken', False))
+                    )
+                    if _tp_new_be is not None:
+                        _tp_old_be = float(sig.tp1)
+                        sig.tp1 = _tp_new_be
+                        pos._be_esc_done = True
+                        pos._be_orig_tp1 = _tp_old_be
+                        if sig.action == "BUY":
+                            pos._be_low = float(p)
                         else:
-                            _bounce_src = float(p)
-                        _bounce_c = _bounce_src - _low_c
+                            pos._be_high = float(p)
+                        #log.info(
+                        #    f"[BEEsc-BT] {sig.symbol} {sig.action} "
+                        #    f"TP {_tp_old_be:.6f} → {_tp_new_be:.6f} "
+                        #    f"({_be_rsn})"
+                        #)
 
-                        if _bounce_c >= _thr_c:
-                            _restore_c = float(pos._be_orig_tp1)
-                            sig.tp1 = _restore_c
-                            pos._be_cancelled = True
-                            log.info(
-                                f"[BEEsc-Cancel-BT] {sig.symbol} "
-                                f"BUY bounce={_bounce_c:.6f} >= "
-                                f"{_thr_c:.6f} -> TP restored to "
-                                f"{_restore_c:.6f} "
-                                f"(mode={'close' if _be_use_close else 'high' if _use_high_for_bounce else 'wick'}, "
-                                f"low={_low_c:.6f}, src={_bounce_src:.6f})"
+            # ══ [BEEsc-CANCEL] track extremes + cancel on strong bounce ══
+            # [BEEsc-Cancel-Close] Optional close-only (no wick)
+            # [BEEsc-Cancel-SR] Optional S/R intact check
+            # [BEEsc-Cancel-USE-HIGH] كشف الارتداد بـ high/low بدل close
+            #   — يمنع race condition حيث close منخفض يخفي ارتداداً حقيقياً
+            if (getattr(pos, '_be_esc_done', False)
+                    and not getattr(pos, '_be_cancelled', False)
+                    and float(getattr(CFG, 'BREAKEVEN_ESCAPE_CANCEL_KAPPA', 0.0)) > 0
+                    and hasattr(pos, '_be_orig_tp1')):
+                try:
+                    _be_use_close = bool(getattr(
+                        CFG, 'BREAKEVEN_ESCAPE_CANCEL_CLOSE_ONLY', False))
+                    _be_sr_check = bool(getattr(
+                        CFG, 'BREAKEVEN_ESCAPE_CANCEL_SR_CHECK', False))
+                    _use_high_for_bounce = bool(getattr(
+                        CFG, 'BREAKEVEN_ESCAPE_CANCEL_USE_HIGH', True))
+                    _be_sr_ok = True
+
+                    # ── [SR check] هل الدعم/المقاومة لا يزال سليماً؟ ──
+                    if _be_sr_check:
+                        _be_lb = int(getattr(
+                            CFG, 'BREAKEVEN_ESCAPE_CANCEL_SR_LOOKBACK', 60))
+                        _be_swing = _find_recent_swing(
+                            ad, max(0, cidx - _be_lb), cidx, sig.action)
+                        if _be_swing is not None:
+                            _be_close_now = float(ad.closes[cidx])
+                            if (sig.action == 'BUY'
+                                    and _be_close_now < _be_swing):
+                                _be_sr_ok = False
+                                log.debug(
+                                    f"[BEEsc-Cancel-SR] {sig.symbol} "
+                                    f"BUY skip: support broken "
+                                    f"close={_be_close_now:.6f}<"
+                                    f"swing={_be_swing:.6f}")
+                            elif (sig.action == 'SELL'
+                                    and _be_close_now > _be_swing):
+                                _be_sr_ok = False
+                                log.debug(
+                                    f"[BEEsc-Cancel-SR] {sig.symbol} "
+                                    f"SELL skip: resistance broken "
+                                    f"close={_be_close_now:.6f}>"
+                                    f"swing={_be_swing:.6f}")
+
+                    # ── [Bounce check] ارتداد كافٍ من القاع/القمة؟ ──
+                    if _be_sr_ok:
+                        _sigma_c = (float(ad.E_therm[fi])
+                                    if 0 <= fi < len(ad.E_therm) else 0.01)
+                        if not np.isfinite(_sigma_c) or _sigma_c <= 1e-9:
+                            _sigma_c = 0.01
+                        _kappa_c = float(CFG.BREAKEVEN_ESCAPE_CANCEL_KAPPA)
+                        _thr_c = _kappa_c * _sigma_c * pos.entry_px
+
+                        if sig.action == "BUY":
+                            # ① تحديث القاع الأدنى المُسجَّل
+                            _low_src = (float(ad.closes[cidx]) if _be_use_close
+                                        else float(ad.lows[cidx]))
+                            _low_c = min(
+                                float(getattr(pos, '_be_low', pos.entry_px)),
+                                _low_src,
                             )
-                    else:
-                        # ① تحديث القمة الأعلى المُسجَّلة
-                        _high_src = (float(ad.closes[cidx]) if _be_use_close
-                                     else float(ad.highs[cidx]))
-                        _high_c = max(
-                            float(getattr(pos, '_be_high', pos.entry_px)),
-                            _high_src,
-                        )
-                        pos._be_high = _high_c
+                            pos._be_low = _low_c
 
-                        # ② مصدر الارتداد: low (افتراضي) أو close
-                        if _be_use_close:
-                            _bounce_src = float(ad.closes[cidx])
-                        elif _use_high_for_bounce:
-                            _bounce_src = float(ad.lows[cidx])
+                            # ② مصدر الارتداد: high (افتراضي) أو close
+                            if _be_use_close:
+                                _bounce_src = float(ad.closes[cidx])
+                            elif _use_high_for_bounce:
+                                _bounce_src = float(ad.highs[cidx])
+                            else:
+                                _bounce_src = float(p)
+                            _bounce_c = _bounce_src - _low_c
+
+                            if _bounce_c >= _thr_c:
+                                _restore_c = float(pos._be_orig_tp1)
+                                sig.tp1 = _restore_c
+                                pos._be_cancelled = True
+                                log.info(
+                                    f"[BEEsc-Cancel-BT] {sig.symbol} "
+                                    f"BUY bounce={_bounce_c:.6f} >= "
+                                    f"{_thr_c:.6f} -> TP restored to "
+                                    f"{_restore_c:.6f} "
+                                    f"(mode={'close' if _be_use_close else 'high' if _use_high_for_bounce else 'wick'}, "
+                                    f"low={_low_c:.6f}, src={_bounce_src:.6f})"
+                                )
                         else:
-                            _bounce_src = float(p)
-                        _bounce_c = _high_c - _bounce_src
-
-                        if _bounce_c >= _thr_c:
-                            _restore_c = float(pos._be_orig_tp1)
-                            sig.tp1 = _restore_c
-                            pos._be_cancelled = True
-                            log.info(
-                                f"[BEEsc-Cancel-BT] {sig.symbol} "
-                                f"SELL bounce={_bounce_c:.6f} >= "
-                                f"{_thr_c:.6f} -> TP restored to "
-                                f"{_restore_c:.6f} "
-                                f"(mode={'close' if _be_use_close else 'low' if _use_high_for_bounce else 'wick'}, "
-                                f"high={_high_c:.6f}, src={_bounce_src:.6f})"
+                            # ① تحديث القمة الأعلى المُسجَّلة
+                            _high_src = (float(ad.closes[cidx]) if _be_use_close
+                                         else float(ad.highs[cidx]))
+                            _high_c = max(
+                                float(getattr(pos, '_be_high', pos.entry_px)),
+                                _high_src,
                             )
-            except Exception as _e_c:
-                log.debug(f"[BEEsc-Cancel-BT] {sig.symbol}: {_e_c}")
+                            pos._be_high = _high_c
+
+                            # ② مصدر الارتداد: low (افتراضي) أو close
+                            if _be_use_close:
+                                _bounce_src = float(ad.closes[cidx])
+                            elif _use_high_for_bounce:
+                                _bounce_src = float(ad.lows[cidx])
+                            else:
+                                _bounce_src = float(p)
+                            _bounce_c = _high_c - _bounce_src
+
+                            if _bounce_c >= _thr_c:
+                                _restore_c = float(pos._be_orig_tp1)
+                                sig.tp1 = _restore_c
+                                pos._be_cancelled = True
+                                log.info(
+                                    f"[BEEsc-Cancel-BT] {sig.symbol} "
+                                    f"SELL bounce={_bounce_c:.6f} >= "
+                                    f"{_thr_c:.6f} -> TP restored to "
+                                    f"{_restore_c:.6f} "
+                                    f"(mode={'close' if _be_use_close else 'low' if _use_high_for_bounce else 'wick'}, "
+                                    f"high={_high_c:.6f}, src={_bounce_src:.6f})"
+                                )
+                except Exception as _e_c:
+                    log.debug(f"[BEEsc-Cancel-BT] {sig.symbol}: {_e_c}")
 
         # ── Determine sub-bar iteration range for this bar ──
         if _use_sub and cidx == pos.entry_ci:
@@ -7812,6 +7853,171 @@ def _advance(pos, ad, to_ci, partial_cb=None, opp_by_sym_ci=None):
                              if getattr(pos, '_be_esc_done', False)
                              else "Hard TP")
                 return px, _tp_label, cidx
+
+        # ══ [PARITY-PATCH v1] Close-based checks ONLY on strictly post-entry bars ══
+        if getattr(CFG, 'PARITY_STRICT_BACKTEST', True) and cidx <= pos.entry_ci:
+            continue
+
+        if getattr(CFG, 'PARITY_STRICT_BACKTEST', True):
+            # ══ [BEEsc-FIX] Price Trigger — يجمع sig_opp من نفس الشمعة ══
+            if (getattr(CFG, 'BREAKEVEN_ESCAPE_ENABLED', False)
+                    and not getattr(pos, '_be_esc_done', False)
+                    and not getattr(pos, '_signal_sl_above_beesc', False)
+                    and pos.sl_dist_initial > 0):
+                # ابحث عن إشارة معاكسة صدرت في نفس الشمعة (إن وجدت)
+                _sig_opp_here = None
+                if (getattr(CFG, 'BREAKEVEN_ESCAPE_SIGNAL_ENABLED', True)
+                        and opp_by_sym_ci is not None):
+                    try:
+                        for _c_opp in opp_by_sym_ci.get((sig.symbol, cidx), []):
+                            if _c_opp.action != sig.action:
+                                _sig_opp_here = _c_opp
+                                break
+                    except Exception:
+                        pass
+                _be_trig, _be_rsn = _should_breakeven_escape(
+                    ad, cidx, float(p), sig.action,
+                    pos.entry_px, pos.sl_dist_initial,
+                    sig_opp=_sig_opp_here,
+                    pos=pos,
+                )
+                if _be_trig:
+                    _tp_new_be = _apply_breakeven_escape(
+                        sig.action, pos.entry_px, pos.sl_dist_initial,
+                        float(sig.tp1),
+                        bool(getattr(pos, 'partial_taken', False))
+                    )
+                    if _tp_new_be is not None:
+                        _tp_old_be = float(sig.tp1)
+                        sig.tp1 = _tp_new_be
+                        pos._be_esc_done = True
+                        pos._be_orig_tp1 = _tp_old_be
+                        if sig.action == "BUY":
+                            pos._be_low = float(p)
+                        else:
+                            pos._be_high = float(p)
+                        #log.info(
+                        #    f"[BEEsc-BT] {sig.symbol} {sig.action} "
+                        #    f"TP {_tp_old_be:.6f} → {_tp_new_be:.6f} "
+                        #    f"({_be_rsn})"
+                        #)
+
+            # ══ [BEEsc-CANCEL] track extremes + cancel on strong bounce ══
+            # [BEEsc-Cancel-Close] Optional close-only (no wick)
+            # [BEEsc-Cancel-SR] Optional S/R intact check
+            # [BEEsc-Cancel-USE-HIGH] كشف الارتداد بـ high/low بدل close
+            #   — يمنع race condition حيث close منخفض يخفي ارتداداً حقيقياً
+            if (getattr(pos, '_be_esc_done', False)
+                    and not getattr(pos, '_be_cancelled', False)
+                    and float(getattr(CFG, 'BREAKEVEN_ESCAPE_CANCEL_KAPPA', 0.0)) > 0
+                    and hasattr(pos, '_be_orig_tp1')):
+                try:
+                    _be_use_close = bool(getattr(
+                        CFG, 'BREAKEVEN_ESCAPE_CANCEL_CLOSE_ONLY', False))
+                    _be_sr_check = bool(getattr(
+                        CFG, 'BREAKEVEN_ESCAPE_CANCEL_SR_CHECK', False))
+                    _use_high_for_bounce = bool(getattr(
+                        CFG, 'BREAKEVEN_ESCAPE_CANCEL_USE_HIGH', True))
+                    _be_sr_ok = True
+
+                    # ── [SR check] هل الدعم/المقاومة لا يزال سليماً؟ ──
+                    if _be_sr_check:
+                        _be_lb = int(getattr(
+                            CFG, 'BREAKEVEN_ESCAPE_CANCEL_SR_LOOKBACK', 60))
+                        _be_swing = _find_recent_swing(
+                            ad, max(0, cidx - _be_lb), cidx, sig.action)
+                        if _be_swing is not None:
+                            _be_close_now = float(ad.closes[cidx])
+                            if (sig.action == 'BUY'
+                                    and _be_close_now < _be_swing):
+                                _be_sr_ok = False
+                                log.debug(
+                                    f"[BEEsc-Cancel-SR] {sig.symbol} "
+                                    f"BUY skip: support broken "
+                                    f"close={_be_close_now:.6f}<"
+                                    f"swing={_be_swing:.6f}")
+                            elif (sig.action == 'SELL'
+                                    and _be_close_now > _be_swing):
+                                _be_sr_ok = False
+                                log.debug(
+                                    f"[BEEsc-Cancel-SR] {sig.symbol} "
+                                    f"SELL skip: resistance broken "
+                                    f"close={_be_close_now:.6f}>"
+                                    f"swing={_be_swing:.6f}")
+
+                    # ── [Bounce check] ارتداد كافٍ من القاع/القمة؟ ──
+                    if _be_sr_ok:
+                        _sigma_c = (float(ad.E_therm[fi])
+                                    if 0 <= fi < len(ad.E_therm) else 0.01)
+                        if not np.isfinite(_sigma_c) or _sigma_c <= 1e-9:
+                            _sigma_c = 0.01
+                        _kappa_c = float(CFG.BREAKEVEN_ESCAPE_CANCEL_KAPPA)
+                        _thr_c = _kappa_c * _sigma_c * pos.entry_px
+
+                        if sig.action == "BUY":
+                            # ① تحديث القاع الأدنى المُسجَّل
+                            _low_src = (float(ad.closes[cidx]) if _be_use_close
+                                        else float(ad.lows[cidx]))
+                            _low_c = min(
+                                float(getattr(pos, '_be_low', pos.entry_px)),
+                                _low_src,
+                            )
+                            pos._be_low = _low_c
+
+                            # ② مصدر الارتداد: high (افتراضي) أو close
+                            if _be_use_close:
+                                _bounce_src = float(ad.closes[cidx])
+                            elif _use_high_for_bounce:
+                                _bounce_src = float(ad.highs[cidx])
+                            else:
+                                _bounce_src = float(p)
+                            _bounce_c = _bounce_src - _low_c
+
+                            if _bounce_c >= _thr_c:
+                                _restore_c = float(pos._be_orig_tp1)
+                                sig.tp1 = _restore_c
+                                pos._be_cancelled = True
+                                log.info(
+                                    f"[BEEsc-Cancel-BT] {sig.symbol} "
+                                    f"BUY bounce={_bounce_c:.6f} >= "
+                                    f"{_thr_c:.6f} -> TP restored to "
+                                    f"{_restore_c:.6f} "
+                                    f"(mode={'close' if _be_use_close else 'high' if _use_high_for_bounce else 'wick'}, "
+                                    f"low={_low_c:.6f}, src={_bounce_src:.6f})"
+                                )
+                        else:
+                            # ① تحديث القمة الأعلى المُسجَّلة
+                            _high_src = (float(ad.closes[cidx]) if _be_use_close
+                                         else float(ad.highs[cidx]))
+                            _high_c = max(
+                                float(getattr(pos, '_be_high', pos.entry_px)),
+                                _high_src,
+                            )
+                            pos._be_high = _high_c
+
+                            # ② مصدر الارتداد: low (افتراضي) أو close
+                            if _be_use_close:
+                                _bounce_src = float(ad.closes[cidx])
+                            elif _use_high_for_bounce:
+                                _bounce_src = float(ad.lows[cidx])
+                            else:
+                                _bounce_src = float(p)
+                            _bounce_c = _high_c - _bounce_src
+
+                            if _bounce_c >= _thr_c:
+                                _restore_c = float(pos._be_orig_tp1)
+                                sig.tp1 = _restore_c
+                                pos._be_cancelled = True
+                                log.info(
+                                    f"[BEEsc-Cancel-BT] {sig.symbol} "
+                                    f"SELL bounce={_bounce_c:.6f} >= "
+                                    f"{_thr_c:.6f} -> TP restored to "
+                                    f"{_restore_c:.6f} "
+                                    f"(mode={'close' if _be_use_close else 'low' if _use_high_for_bounce else 'wick'}, "
+                                    f"high={_high_c:.6f}, src={_bounce_src:.6f})"
+                                )
+                except Exception as _e_c:
+                    log.debug(f"[BEEsc-Cancel-BT] {sig.symbol}: {_e_c}")
 
         # ── Physics-based exits (close-only, per main bar) ──
         is_apex, apex_rsn = False, ""
@@ -8087,7 +8293,386 @@ def cap_notional(qty: float, price: float) -> float:
         return cap / price
     return qty
 
-def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
+def _ts_to_ns(ts) -> int:
+    """Version-safe conversion of pandas Timestamp to UTC epoch nanoseconds."""
+    _t = pd.Timestamp(ts)
+    if _t.tz is None:
+        _t = _t.tz_localize('UTC')
+    else:
+        _t = _t.tz_convert('UTC')
+    return int(_t.as_unit('ns').value)
+
+
+def _resample_1h_to_strided_4h(df_1h: pd.DataFrame, phase: int,
+                                 is_live: bool = False,
+                                 now_ts: Optional[float] = None) -> Optional[pd.DataFrame]:
+    """
+    Aggregates 1h OHLCV into true 4h candles for phase in {0, 1, 2, 3}.
+      phase 0: 00, 04, 08, 12, 16, 20 UTC
+      phase 1: 01, 05, 09, 13, 17, 21 UTC
+      phase 2: 02, 06, 10, 14, 18, 22 UTC
+      phase 3: 03, 07, 11, 15, 19, 23 UTC
+    """
+    if df_1h is None or len(df_1h) < 40:
+        return None
+    d = df_1h
+    if d.index.tz is None:
+        d = d.copy()
+        d.index = d.index.tz_localize('UTC')
+    p = int(phase) % 4
+    r = d.resample('4h', origin='epoch', offset=f'{p}h',
+                   label='left', closed='left')
+    agg = r.agg({
+        'Open': 'first',
+        'High': 'max',
+        'Low': 'min',
+        'Close': 'last',
+        'Volume': 'sum',
+    })
+    cnt = d['Close'].resample('4h', origin='epoch', offset=f'{p}h',
+                              label='left', closed='left').count()
+    agg = agg.dropna(subset=['Open', 'High', 'Low', 'Close'])
+    if len(agg) == 0:
+        return None
+    cnt = cnt.reindex(agg.index).fillna(0)
+
+    if not is_live:
+        agg = agg[cnt == 4]
+        return agg if len(agg) > 0 else None
+
+    # Live: keep all complete historical 4h bars (cnt == 4) plus the forming bar
+    _now = float(now_ts if now_ts is not None else time.time())
+    _last_open = float(pd.Timestamp(agg.index[-1]).timestamp())
+    _last_is_closed = (_last_open + 14400.0 <= _now + 1.0) and (int(cnt.iloc[-1]) == 4)
+    if _last_is_closed:
+        # Ensure iloc[-2] is the just-closed bar and iloc[-1] is a forming placeholder
+        _valid_mask = (cnt == 4)
+        agg = agg[_valid_mask]
+        if len(agg) == 0:
+            return None
+        _next_ts = pd.Timestamp(agg.index[-1]) + pd.Timedelta(hours=4)
+        _last_c = float(agg['Close'].iloc[-1])
+        _ph = pd.DataFrame(
+            {'Open': [_last_c], 'High': [_last_c], 'Low': [_last_c],
+             'Close': [_last_c], 'Volume': [0.0]},
+            index=pd.DatetimeIndex([_next_ts], tz='UTC'),
+        )
+        agg = pd.concat([agg, _ph])
+    else:
+        _keep_mask = (cnt == 4)
+        _keep_mask.iloc[-1] = True
+        agg = agg[_keep_mask]
+    return agg if len(agg) >= 2 else None
+
+
+def _strided_active_phase(cached_1h: Dict[str, pd.DataFrame],
+                          now_ts: Optional[float] = None) -> int:
+    """Returns which 4h phase (0..3) closed most recently."""
+    _now = float(now_ts if now_ts is not None else time.time())
+    cur_h_open = (int(_now) // 3600) * 3600
+    last_closed_h = None
+    for df in (cached_1h or {}).values():
+        if df is not None and len(df) >= 2:
+            try:
+                _t = int(pd.Timestamp(df.index[-2]).timestamp())
+                if _t < cur_h_open:
+                    if last_closed_h is None or _t > last_closed_h:
+                        last_closed_h = _t
+            except Exception:
+                pass
+    if last_closed_h is None:
+        last_closed_h = cur_h_open - 3600
+    hour_utc = int(datetime.fromtimestamp(last_closed_h, timezone.utc).hour)
+    return (hour_utc + 1) % 4
+
+
+_STRIDED_TS_NS_CACHE: Dict[int, np.ndarray] = {}
+
+
+def _get_ad_ts_ns(ad) -> np.ndarray:
+    _aid = id(ad)
+    arr = _STRIDED_TS_NS_CACHE.get(_aid)
+    if arr is None or len(arr) != len(ad.timestamps):
+        _idx = pd.DatetimeIndex(ad.timestamps)
+        if _idx.tz is None:
+            _idx = _idx.tz_localize('UTC')
+        else:
+            _idx = _idx.tz_convert('UTC')
+        arr = _idx.as_unit('ns').asi8
+        if len(_STRIDED_TS_NS_CACHE) > 2000:
+            _STRIDED_TS_NS_CACHE.clear()
+        _STRIDED_TS_NS_CACHE[_aid] = arr
+    return arr
+
+
+def _advance_until_ts(pos, ad, up_to_ns: int, partial_cb=None,
+                      opp_by_sym_ci=None):
+    """
+    Chronological sub-bar-exact advancement up to UTC nanosecond `up_to_ns`.
+    Returns (exit_px, exit_rsn, exit_ci, exit_ns). Zero look-ahead across phases.
+    """
+    sig = pos.signal
+    trail_sl = pos.trail_sl
+    start = pos.current_ci + 1
+    end = len(ad.closes) - 1
+    if start > end:
+        return 0., "", -1, 0
+
+    pen_frac = CFG.FILL_PENETRATION_BPS * 1e-4 if CFG.FILL_APPLY_TO_EXITS else 0.0
+    _use_sub = (ad.sub_highs is not None
+                and ad.sub_lows is not None
+                and ad.sub_per_main >= 2)
+    tf_ns = int(CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 14400) * 1_000_000_000
+    sub_pm = int(ad.sub_per_main) if _use_sub else 1
+    sub_ns = max(1, tf_ns // max(sub_pm, 1))
+
+    def _check_sl_tp(high, low):
+        if sig.action == "BUY":
+            sl_trig = trail_sl * (1.0 - pen_frac)
+            tp_trig = sig.tp1 * (1.0 + pen_frac)
+            sl_hit = low <= sl_trig
+            tp_hit = high >= tp_trig
+        else:
+            sl_trig = trail_sl * (1.0 + pen_frac)
+            tp_trig = sig.tp1 * (1.0 - pen_frac)
+            sl_hit = high >= sl_trig
+            tp_hit = low <= tp_trig
+        if sl_hit and tp_hit:
+            return "SL", trail_sl
+        if sl_hit:
+            return "SL", trail_sl
+        if tp_hit:
+            return "TP", sig.tp1
+        return None, 0.0
+
+    _ad_ts_ns = _get_ad_ts_ns(ad)
+    for cidx in range(start, end + 1):
+        bar_open_ns = int(_ad_ts_ns[cidx])
+        if bar_open_ns >= up_to_ns:
+            break
+
+        p = ad.closes[cidx]
+        fi = cidx - ad.feat_start
+
+        if _use_sub:
+            j_start = int(getattr(pos, 'sub_cursor', 0)) if cidx == start else 0
+            if cidx == pos.entry_ci and j_start <= int(pos.entry_sub_idx):
+                j_start = int(pos.entry_sub_idx) + 1
+
+            bar_finished = True
+            for j in range(j_start, sub_pm):
+                sub_end_ns = bar_open_ns + (j + 1) * sub_ns
+                if sub_end_ns > up_to_ns:
+                    pos.trail_sl = trail_sl
+                    pos.current_ci = cidx - 1
+                    pos.sub_cursor = j
+                    bar_finished = False
+                    break
+
+                s_high = ad.sub_highs[cidx, j]
+                s_low = ad.sub_lows[cidx, j]
+                if not np.isfinite(s_high) or not np.isfinite(s_low):
+                    continue
+
+                if sig.action == "BUY":
+                    mfe_cand = (s_high - pos.entry_px) / pos.entry_px
+                else:
+                    mfe_cand = (pos.entry_px - s_low) / pos.entry_px
+                if mfe_cand > pos.mfe_frac:
+                    pos.mfe_frac = mfe_cand
+
+                if not getattr(CFG, 'TRAIL_ENABLED', True) and getattr(CFG, 'BREAKEVEN_ENABLED', True):
+                    _sl_f = (pos.sl_dist_initial / pos.entry_px
+                             if pos.entry_px > 0 and pos.sl_dist_initial > 0 else 0.01)
+                    if pos.mfe_frac >= _sl_f * float(getattr(CFG, 'BREAKEVEN_AT_R', 1.0)):
+                        if sig.action == "BUY" and pos.entry_px > trail_sl:
+                            trail_sl = pos.entry_px
+                        elif sig.action == "SELL" and pos.entry_px < trail_sl:
+                            trail_sl = pos.entry_px
+
+                _td = pos.trail_dist_frac if pos.trail_dist_frac > 0 else CFG.TRAIL_DISTANCE
+                _sl_f = (pos.sl_dist_initial / pos.entry_px
+                         if pos.entry_px > 0 and pos.sl_dist_initial > 0 else 0.01)
+                _ta_eff = _sl_f * float(getattr(CFG, 'TRAIL_ACTIVATE_AT_R', 1.0))
+                if CFG.TRAIL_ENABLED and pos.mfe_frac >= _ta_eff:
+                    if sig.action == "BUY":
+                        peak = pos.peak_price if pos.peak_price > 0 else pos.entry_px
+                        if s_high > peak:
+                            peak = s_high; pos.peak_price = peak
+                        new_sl = peak * (1.0 - _td)
+                        if new_sl > trail_sl * (1.0 + CFG.TRAIL_MIN_STEP):
+                            trail_sl = new_sl
+                    else:
+                        peak = pos.peak_price if pos.peak_price > 0 else pos.entry_px
+                        if s_low < peak or peak == 0:
+                            peak = s_low; pos.peak_price = peak
+                        new_sl = peak * (1.0 + _td)
+                        if new_sl < trail_sl * (1.0 - CFG.TRAIL_MIN_STEP):
+                            trail_sl = new_sl
+
+                if (getattr(CFG, 'PARTIAL_TP_ENABLED', False)
+                        and not getattr(pos, 'partial_taken', False)
+                        and partial_cb is not None and pos.sl_dist_initial > 0):
+                    _ptr = float(getattr(CFG, 'PARTIAL_TP_R', 1.0))
+                    if sig.action == "BUY":
+                        _trig = pos.entry_px + pos.sl_dist_initial * _ptr
+                        if s_high >= _trig:
+                            pos.partial_taken = True
+                            partial_cb(pos, _trig, cidx)
+                    else:
+                        _trig = pos.entry_px - pos.sl_dist_initial * _ptr
+                        if s_low <= _trig:
+                            pos.partial_taken = True
+                            partial_cb(pos, _trig, cidx)
+
+                res, px = _check_sl_tp(s_high, s_low)
+                if res == "SL":
+                    pos.trail_sl = trail_sl; pos.current_ci = cidx; pos.sub_cursor = j + 1
+                    return px, "Emergency SL", cidx, sub_end_ns
+                if res == "TP":
+                    pos.trail_sl = trail_sl; pos.current_ci = cidx; pos.sub_cursor = j + 1
+                    _tp_lbl = "BEEsc-breakeven" if getattr(pos, '_be_esc_done', False) else "Hard TP"
+                    return px, _tp_lbl, cidx, sub_end_ns
+
+            if not bar_finished:
+                return 0., "", -1, 0
+            pos.sub_cursor = 0
+
+        bar_close_ns = bar_open_ns + tf_ns
+        if bar_close_ns > up_to_ns:
+            pos.trail_sl = trail_sl
+            pos.current_ci = cidx - 1
+            pos.sub_cursor = sub_pm
+            return 0., "", -1, 0
+
+        # Close-only checks ONLY on strictly post-entry bars
+        if cidx <= pos.entry_ci:
+            pos.current_ci = cidx
+            continue
+
+        if (getattr(CFG, 'BREAKEVEN_ESCAPE_ENABLED', False)
+                and not getattr(pos, '_be_esc_done', False)
+                and not getattr(pos, '_signal_sl_above_beesc', False)
+                and pos.sl_dist_initial > 0):
+            _sig_opp_here = None
+            if getattr(CFG, 'BREAKEVEN_ESCAPE_SIGNAL_ENABLED', True) and opp_by_sym_ci is not None:
+                try:
+                    for _c_opp in opp_by_sym_ci.get((sig.symbol, cidx), []):
+                        if _c_opp.action != sig.action:
+                            _sig_opp_here = _c_opp
+                            break
+                except Exception:
+                    pass
+            _be_trig, _be_rsn = _should_breakeven_escape(
+                ad, cidx, float(p), sig.action,
+                pos.entry_px, pos.sl_dist_initial,
+                sig_opp=_sig_opp_here, pos=pos,
+            )
+            if _be_trig:
+                _tp_new_be = _apply_breakeven_escape(
+                    sig.action, pos.entry_px, pos.sl_dist_initial,
+                    float(sig.tp1), bool(getattr(pos, 'partial_taken', False))
+                )
+                if _tp_new_be is not None:
+                    _tp_old_be = float(sig.tp1)
+                    sig.tp1 = _tp_new_be
+                    pos._be_esc_done = True
+                    pos._be_orig_tp1 = _tp_old_be
+                    if sig.action == "BUY":
+                        pos._be_low = float(p)
+                    else:
+                        pos._be_high = float(p)
+
+        if (getattr(pos, '_be_esc_done', False)
+                and not getattr(pos, '_be_cancelled', False)
+                and float(getattr(CFG, 'BREAKEVEN_ESCAPE_CANCEL_KAPPA', 0.0)) > 0
+                and hasattr(pos, '_be_orig_tp1')):
+            try:
+                _be_use_close = bool(getattr(CFG, 'BREAKEVEN_ESCAPE_CANCEL_CLOSE_ONLY', False))
+                _be_sr_check = bool(getattr(CFG, 'BREAKEVEN_ESCAPE_CANCEL_SR_CHECK', False))
+                _use_high_for_bounce = bool(getattr(CFG, 'BREAKEVEN_ESCAPE_CANCEL_USE_HIGH', True))
+                _be_sr_ok = True
+                if _be_sr_check:
+                    _be_lb = int(getattr(CFG, 'BREAKEVEN_ESCAPE_CANCEL_SR_LOOKBACK', 60))
+                    _be_swing = _find_recent_swing(ad, max(0, cidx - _be_lb), cidx, sig.action)
+                    if _be_swing is not None:
+                        _be_cn = float(ad.closes[cidx])
+                        if (sig.action == 'BUY' and _be_cn < _be_swing) or (sig.action == 'SELL' and _be_cn > _be_swing):
+                            _be_sr_ok = False
+                if _be_sr_ok:
+                    _sigma_c = float(ad.E_therm[fi]) if 0 <= fi < len(ad.E_therm) else 0.01
+                    if not np.isfinite(_sigma_c) or _sigma_c <= 1e-9:
+                        _sigma_c = 0.01
+                    _thr_c = float(CFG.BREAKEVEN_ESCAPE_CANCEL_KAPPA) * _sigma_c * pos.entry_px
+                    if sig.action == "BUY":
+                        _low_c = min(float(getattr(pos, '_be_low', pos.entry_px)),
+                                     float(ad.closes[cidx]) if _be_use_close else float(ad.lows[cidx]))
+                        pos._be_low = _low_c
+                        _b_src = float(ad.closes[cidx]) if _be_use_close else (float(ad.highs[cidx]) if _use_high_for_bounce else float(p))
+                        if (_b_src - _low_c) >= _thr_c:
+                            sig.tp1 = float(pos._be_orig_tp1)
+                            pos._be_cancelled = True
+                    else:
+                        _high_c = max(float(getattr(pos, '_be_high', pos.entry_px)),
+                                      float(ad.closes[cidx]) if _be_use_close else float(ad.highs[cidx]))
+                        pos._be_high = _high_c
+                        _b_src = float(ad.closes[cidx]) if _be_use_close else (float(ad.lows[cidx]) if _use_high_for_bounce else float(p))
+                        if (_high_c - _b_src) >= _thr_c:
+                            sig.tp1 = float(pos._be_orig_tp1)
+                            pos._be_cancelled = True
+            except Exception:
+                pass
+
+        is_apex, apex_rsn = (False, "")
+        if getattr(CFG, 'APEX_ENABLED', True):
+            is_apex, apex_rsn = check_thermodynamic_apex(sig.action, pos.entry_px, p, ad, fi)
+        if is_apex:
+            pos.trail_sl = trail_sl; pos.current_ci = cidx
+            return p, apex_rsn, cidx, bar_close_ns
+
+        if getattr(CFG, 'RESCUE_EXIT_ENABLED', False):
+            try:
+                _re_ex, _re_rsn, _ = _rescue_check(
+                    {'entry': float(pos.entry_px), 'sl': float(trail_sl),
+                     'action': str(sig.action), 'tp1': float(sig.tp1)},
+                    ad, cidx, fi, cidx - pos.entry_ci, bool(getattr(pos, '_be_esc_done', False)), CFG
+                )
+                if _re_ex:
+                    pos.trail_sl = trail_sl; pos.current_ci = cidx
+                    return p, _re_rsn, cidx, bar_close_ns
+            except Exception:
+                pass
+
+        if 0 < fi < len(ad.V) and cidx > 0:
+            V_curr = ad.V[fi]
+            V_prev = ad.V[fi - 1]
+            div_t = (V_curr - V_prev) / (V_prev + 1e-12)
+            dH_curr = ad.dH[fi] if fi < len(ad.dH) else 0.
+            if div_t > CFG.TOPO_DIV_THRESHOLD and dH_curr > 0:
+                pos.trail_sl = trail_sl; pos.current_ci = cidx
+                return p, f"Topo-Div({div_t:.3f})", cidx, bar_close_ns
+
+        if cidx - pos.entry_ci > effective_bars(CFG.MAX_HOLD_BARS):
+            pos.trail_sl = trail_sl; pos.current_ci = cidx
+            return p, "MaxHold", cidx, bar_close_ns
+
+        if getattr(CFG, 'TIME_KILL_ENABLED', False):
+            _tk_bars = effective_bars(int(getattr(CFG, 'TIME_KILL_BARS', 10)))
+            if (cidx - pos.entry_ci) >= _tk_bars and pos.sl_dist_initial > 0:
+                _pnl_f = ((p - pos.entry_px) / pos.entry_px) if sig.action == "BUY" else ((pos.entry_px - p) / pos.entry_px)
+                _sl_f0 = pos.sl_dist_initial / pos.entry_px
+                _r_now = _pnl_f / _sl_f0 if _sl_f0 > 0 else 0.0
+                if _r_now < float(getattr(CFG, 'TIME_KILL_MIN_R', 0.5)):
+                    pos.trail_sl = trail_sl; pos.current_ci = cidx
+                    return p, f"TimeKill({_r_now:.2f}R)", cidx, bar_close_ns
+
+        pos.current_ci = cidx
+
+    pos.trail_sl = trail_sl
+    return 0., "", -1, 0
+
+
+def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_phase=None):
     """
     محاكاة المحفظة متعددة المراكز (Backtest Engine):
     - تطبق قانون القوة (Power-Law Scaling) لتعديل المخاطرة ديناميكياً.
@@ -8099,8 +8684,9 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
     equity   = [capital]
     trades_out: List[Trade] = []
     open_pos: Dict[str, OpenPosition] = {}
-    # ══ [RE-ENTRY COOLDOWN] Track last exit bar per symbol ══
+    # ══ [RE-ENTRY COOLDOWN] Track last exit bar & timestamp per symbol ══
     last_exit_ci: Dict[str, int] = {}
+    last_exit_ns: Dict[str, int] = {}
     # ══ [BACKTEST REALISM] Precompute which entries actually fill ══
     # When SIMULATE_LIVE_FAITHFULLY, use the LIVE entry timeout
     # (PO_MAX_WAIT_S seconds converted to bars) instead of the
@@ -8129,7 +8715,29 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
     _td_enabled = _sim_live and bool(getattr(CFG, 'ENTRY_TIME_DECAY', False))
 
     # ══ [PARITY] Watch mode → use _precompute_watch_fills ══
-    if (not WATCH_REMOVED) and getattr(CFG, 'WATCH_MODE_ENABLED', False):
+    if assets_by_phase is not None:
+        fill_map = {}
+        _by_ph = defaultdict(list)
+        for _si, _sg in enumerate(signals):
+            _by_ph[int(getattr(_sg, 'phase', 0))].append((_si, _sg))
+        for _ph, _lst in _by_ph.items():
+            _ph_sigs = [_sg for _, _sg in _lst]
+            _ph_fm = precompute_entry_fills(
+                assets_by_phase[_ph], _ph_sigs,
+                max_wait_bars=_effective_wait_bars,
+                pen_bps=CFG.FILL_PENETRATION_BPS,
+                time_decay_enabled=_td_enabled,
+                time_decay_bars=(CFG.ENTRY_TIME_DECAY_BARS_1,
+                                 CFG.ENTRY_TIME_DECAY_BARS_2,
+                                 CFG.ENTRY_TIME_DECAY_BARS_3),
+                time_decay_mults=(CFG.ENTRY_TIME_DECAY_MULT_1,
+                                  CFG.ENTRY_TIME_DECAY_MULT_2,
+                                  CFG.ENTRY_TIME_DECAY_MULT_3),
+                use_time_decay_price=_td_enabled,
+            )
+            for _li, (_orig_si, _) in enumerate(_lst):
+                fill_map[_orig_si] = _ph_fm.get(_li)
+    elif (not WATCH_REMOVED) and getattr(CFG, 'WATCH_MODE_ENABLED', False):
         fill_map = _precompute_watch_fills(assets, signals)
         log.info("  [Backtest Watch] using watch-then-trigger parity "
                  "logic (proximity + structure + dynamic offset)")
@@ -8171,8 +8779,11 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
         else:
             gross = (pos.entry_px - exit_eff) * pos.pos_size
 
-        # ══ [FEES] entry is maker (GTX); exit is maker or taker ══
-        entry_fee = pos.pos_size * pos.entry_px * CFG.MAKER_FEE
+        # ══ [FEES / PARITY-PATCH v1] entry fee matches maker vs marketable taker ══
+        _entry_fee_rate = (CFG.TAKER_FEE
+                           if getattr(pos, 'entry_is_taker', False)
+                           else CFG.MAKER_FEE)
+        entry_fee = pos.pos_size * pos.entry_px * _entry_fee_rate
         _exit_fee_rate = CFG.TAKER_FEE if _is_taker else CFG.MAKER_FEE
         exit_fee  = pos.pos_size * exit_eff * _exit_fee_rate
         fee       = entry_fee + exit_fee
@@ -8191,7 +8802,7 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
         peak_cap= max(peak_cap, capital)
         equity.append(capital)
 
-        lr = float(np.log((cap0+net)/cap0)) if cap0>0 else 0.
+        lr = float(np.log(max((cap0+net)/cap0, 1e-9))) if cap0>0 else 0.
         lw = (pos.pos_size*pos.entry_px) > (adv_here*24*CFG.MAX_ADV_FRACTION)
 
         trades_out.append(Trade(
@@ -8258,14 +8869,25 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
         _close_qty = pos.pos_size * _pct
         if _close_qty <= 0:
             return
-        adv_here = ad_here = pos.entry_cap  # placeholder — see below
+        _ad_p = assets.get(sig.symbol)
+        adv_here = (float(_ad_p.adv_usd[min(ci, len(_ad_p.adv_usd) - 1)])
+                    if _ad_p is not None and len(_ad_p.adv_usd) > 0
+                    else 1e8)
+        _exit_act_p = "SELL" if sig.action == "BUY" else "BUY"
+        _px_p = (apply_slippage(px, _close_qty, adv_here, _exit_act_p,
+                                mode, is_taker=True)
+                 if getattr(CFG, 'PARITY_STRICT_BACKTEST', True)
+                 else px)
         # Compute gross PnL for the partial close
         if sig.action == "BUY":
-            _gross = (px - pos.entry_px) * _close_qty
+            _gross = (_px_p - pos.entry_px) * _close_qty
         else:
-            _gross = (pos.entry_px - px) * _close_qty
-        _entry_fee = _close_qty * pos.entry_px * CFG.MAKER_FEE
-        _exit_fee  = _close_qty * px * CFG.TAKER_FEE
+            _gross = (pos.entry_px - _px_p) * _close_qty
+        _entry_fee_rate_p = (CFG.TAKER_FEE
+                             if getattr(pos, 'entry_is_taker', False)
+                             else CFG.MAKER_FEE)
+        _entry_fee = _close_qty * pos.entry_px * _entry_fee_rate_p
+        _exit_fee  = _close_qty * _px_p * CFG.TAKER_FEE
         _fee = _entry_fee + _exit_fee
         _net = _gross - _fee
         capital += _net
@@ -8291,16 +8913,26 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
 
         # 1. تحديث ومراقبة الفضاء للمراكز المفتوحة (التقدم في الزمكان)
         to_close = []
+        _sig_entry_ns = _ts_to_ns(sig.timestamp) + int(CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 14400) * 1_000_000_000
         for sym, pos in open_pos.items():
-            ad   = assets[sym]
-            toci = _ts_to_ci(ad, sig.timestamp)
-            ep, er, ec = _advance(pos, ad, toci, partial_cb=_partial_tp,
-                                   opp_by_sym_ci=_opp_by_sym_ci)
+            if assets_by_phase is not None:
+                _pos_ph = int(getattr(pos, 'phase', 0))
+                ad = assets_by_phase[_pos_ph][sym]
+                ep, er, ec, ex_ns = _advance_until_ts(
+                    pos, ad, _sig_entry_ns, partial_cb=_partial_tp,
+                    opp_by_sym_ci=_opp_by_sym_ci
+                )
+            else:
+                ad = assets[sym]
+                toci = _ts_to_ci(ad, sig.timestamp)
+                ep, er, ec = _advance(pos, ad, toci, partial_cb=_partial_tp,
+                                       opp_by_sym_ci=_opp_by_sym_ci)
+                ex_ns = _ts_to_ns(ad.timestamps[min(max(ec, 0), len(ad.timestamps) - 1)]) if ep > 0 else 0
             if ep > 0:
                 _close(pos, ad, ep, er, ec)
                 to_close.append(sym)
-                # ══ [RE-ENTRY COOLDOWN] Record exit bar ══
                 last_exit_ci[sym] = int(ec)
+                last_exit_ns[sym] = int(ex_ns)
         for sym in to_close:
             del open_pos[sym]
 
@@ -8402,12 +9034,17 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
 
         # ══ [RE-ENTRY COOLDOWN] Block re-entry too soon after exit ══
         if CFG.REENTRY_COOLDOWN_ENABLED:
-            _last = last_exit_ci.get(sym, -10**9)
-            if (sig.close_idx - _last) < CFG.REENTRY_COOLDOWN_BARS:
-                log.debug(f"[Cooldown] {sym} blocked "
-                          f"(exit@{_last}, sig@{sig.close_idx}, "
-                          f"need≥{CFG.REENTRY_COOLDOWN_BARS})")
-                continue
+            if assets_by_phase is not None and float(getattr(CFG, 'STRIDED_4H_COOLDOWN_HOURS', 0.0) or 0.0) > 0.0:
+                _cd_ns = int(float(CFG.STRIDED_4H_COOLDOWN_HOURS) * 3600.0 * 1_000_000_000)
+                if (_sig_entry_ns - last_exit_ns.get(sym, -10**19)) < _cd_ns:
+                    continue
+            else:
+                _last = last_exit_ci.get(sym, -10**9)
+                if (sig.close_idx - _last) < CFG.REENTRY_COOLDOWN_BARS:
+                    log.debug(f"[Cooldown] {sym} blocked "
+                              f"(exit@{_last}, sig@{sig.close_idx}, "
+                              f"need≥{CFG.REENTRY_COOLDOWN_BARS})")
+                    continue
 
         # تراجع المحفظة (Drawdown Factor)
         drawdown = (peak_cap - capital) / (peak_cap + 1e-12)
@@ -8422,7 +9059,8 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
         )
         if too_corr: continue
 
-        ad = assets[sym]
+        _sig_phase = int(getattr(sig, 'phase', 0))
+        ad = assets_by_phase[_sig_phase][sym] if assets_by_phase is not None else assets[sym]
 
         # ══ [UNIFIED ENTRY] Look up Stage 1 or Stage 2 ══
         fill_info = fill_map.get(sig_i)
@@ -8464,8 +9102,15 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
         # ══ [SUB-BARS] Find the sub-bar within the entry bar where
         # the limit was first touched. This is used by _advance to
         # start SL/TP checks AFTER the fill (not before).
-        opt_sub_idx = 0
-        if (ad.sub_highs is not None and ad.sub_lows is not None
+        _is_mkt_entry = bool(
+            getattr(CFG, 'PARITY_STRICT_BACKTEST', True)
+            and getattr(CFG, 'LIVE_ENTRY_MARKETABLE', True)
+            and not getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False)
+            and not getattr(CFG, 'CONFIRM_ENTRY_ENABLED', False)
+        )
+        opt_sub_idx = -1 if _is_mkt_entry else 0
+        if (not _is_mkt_entry
+                and ad.sub_highs is not None and ad.sub_lows is not None
                 and ad.sub_per_main >= 2
                 and 0 <= opt_ci < ad.sub_highs.shape[0]):
             _pen_frac_sb = CFG.FILL_PENETRATION_BPS * 1e-4
@@ -8629,8 +9274,9 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
         # Store risk_frac for heat accounting
         sig.dynamic_risk = float(risk_frac)   # ← critical: heat tracking uses this
 
-        # تنفيذ الانزلاق (مساوي لصفر لأننا صانعي سيولة Maker)
-        eff_px    = apply_slippage(opt_px, qty, sig.adv_usd, sig.action, mode)
+        # تنفيذ الانزلاق (Taker عند Marketable، و 0 عند Maker)
+        eff_px    = apply_slippage(opt_px, qty, sig.adv_usd, sig.action,
+                                   mode, is_taker=_is_mkt_entry)
         slip_paid = abs(eff_px-opt_px)*qty
 
         # تعديل إحداثيات الوقف بناءً على سعر الدخول الفعلي بعد انزلاق الشبكة
@@ -8657,26 +9303,45 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
                               len(ad.E_therm) - 1))
         trail_d, trail_a = compute_trail_params(ad, entry_fi)
 
+        _has_sub_bt = (
+            getattr(CFG, 'PARITY_STRICT_BACKTEST', True)
+            and ad.sub_highs is not None and ad.sub_lows is not None
+            and ad.sub_per_main >= 2
+        )
         open_pos[sym] = OpenPosition(
             symbol=sym, signal=sig,
             entry_px=eff_px, pos_size=qty, trail_sl=sl_h,
-            entry_cap=capital, entry_ci=opt_ci, current_ci=opt_ci,
+            entry_cap=capital, entry_ci=opt_ci,
+            current_ci=(opt_ci - 1 if _has_sub_bt else opt_ci),
             slip_paid=slip_paid, opt_entry=opt_entry, tri_entry=sig.tri_val,
             trail_dist_frac=trail_d,
             trail_activate_frac=trail_a,
             sl_dist_initial=float(abs(eff_px - sl_h)),
             trail_peak_R=0.0,
             entry_sub_idx=opt_sub_idx,
+            entry_is_taker=_is_mkt_entry,
+            phase=_sig_phase,
+            sub_cursor=(opt_sub_idx + 1 if opt_sub_idx >= 0 else 0),
         )
 
     for sym, pos in list(open_pos.items()):
-        ad = assets[sym]
-        # [N6-FIX] simulate SL/TP/MaxHold on remaining bars before
-        # closing at the final price. Matches live broker behaviour.
-        _advance(pos, ad, len(ad.closes) - 1, partial_cb=_partial_tp,
-                 opp_by_sym_ci=_opp_by_sym_ci)
-        ep = ad.closes[-1]
-        _close(pos, ad, ep, "EndOfData", len(ad.closes)-1)
+        if assets_by_phase is not None:
+            ad = assets_by_phase[int(getattr(pos, 'phase', 0))][sym]
+            _ep_f, _er_f, _ec_f, _ = _advance_until_ts(
+                pos, ad, 10**19, partial_cb=_partial_tp,
+                opp_by_sym_ci=_opp_by_sym_ci
+            )
+        else:
+            ad = assets[sym]
+            _ep_f, _er_f, _ec_f = _advance(
+                pos, ad, len(ad.closes) - 1, partial_cb=_partial_tp,
+                opp_by_sym_ci=_opp_by_sym_ci
+            )
+        if _ep_f > 0:
+            _close(pos, ad, _ep_f, _er_f, _ec_f)
+        else:
+            ep = ad.closes[-1]
+            _close(pos, ad, ep, "EndOfData", len(ad.closes) - 1)
 
     return trades_out, equity
 
@@ -9754,8 +10419,13 @@ def compute_rule_thresholds(assets) -> None:
             n = len(closes)
             if n < 120:
                 continue
-            # sample every 10th bar for speed
-            for ci in range(100, n, 10):
+            # [PARITY-PATCH v1] sample strictly from training window (no future leakage)
+            _end_ci_rt = n
+            if getattr(CFG, 'PARITY_STRICT_BACKTEST', True):
+                _t_lim = int(getattr(ad, 'feat_start', 0)) + int(getattr(ad, 'train_end', n))
+                if _t_lim >= 120:
+                    _end_ci_rt = min(n, _t_lim)
+            for ci in range(100, _end_ci_rt, 10):
                 w = closes[ci-100: ci+1]
                 lr = np.diff(np.log(np.maximum(w, 1e-12)))
                 rvol24_vals.append(float(np.std(lr)))
@@ -10247,11 +10917,39 @@ def run_backtest(cfg):
     syms = scan_top_assets(exchange, cfg.n_assets)
 
     log.info("§2  جلب البيانات (متوازٍ)...")
-    # ══ [SUB-BARS] Fetch main + sub together ══
-    raw, raw_sub = fetch_all_with_subbars(
-        syms, exchange, cfg.timeframe, cfg.history_days, workers=5
-    )
-    if not raw: log.error("لا بيانات."); return
+    _use_strided = bool(getattr(CFG, 'STRIDED_4H_ENABLED', True) and cfg.timeframe == "4h")
+    raw_by_phase = None
+    if _use_strided:
+        log.info("  [Strided-4H] Fetching 1h bars + 5m sub-bars for 4-phase 4h streams...")
+        raw_1h = fetch_all(syms, exchange, "1h", cfg.history_days, workers=5)
+        if not raw_1h: log.error("لا بيانات."); return
+        raw_sub = {}
+        _sub_tf_st = _get_subbars_tf(cfg.timeframe)
+        if _sub_tf_st and getattr(CFG, 'SUBBARS_ENABLED', True):
+            with ThreadPoolExecutor(max_workers=5) as _ex_s:
+                _fs = {_ex_s.submit(_load_cached_sub, _s, exchange, _sub_tf_st, cfg.history_days): _s
+                       for _s in raw_1h.keys()}
+                for _f in as_completed(_fs):
+                    _sym_s = _fs[_f]
+                    try:
+                        _df_s = _f.result()
+                        if _df_s is not None and len(_df_s) > 0:
+                            raw_sub[_sym_s] = _df_s
+                    except Exception:
+                        pass
+        raw_by_phase = {0: {}, 1: {}, 2: {}, 3: {}}
+        for _ph in (0, 1, 2, 3):
+            for _sym_r, _df_r in raw_1h.items():
+                _df_ph = _resample_1h_to_strided_4h(_df_r, _ph, is_live=False)
+                if _df_ph is not None and len(_df_ph) >= CFG.N + CFG.W + 100:
+                    raw_by_phase[_ph][_sym_r] = _df_ph
+        raw = raw_by_phase[0]
+        if not raw: log.error("لا بيانات بعد التجميع."); return
+    else:
+        raw, raw_sub = fetch_all_with_subbars(
+            syms, exchange, cfg.timeframe, cfg.history_days, workers=5
+        )
+        if not raw: log.error("لا بيانات."); return
 
     # [ccxt 4.x FIX] Prefetch leverage tiers for all symbols
     try:
@@ -10367,46 +11065,100 @@ def run_backtest(cfg):
         elapsed = time.time() - t_start
         log.info(f"  [Serial] done in {elapsed:.1f}s")
 
+    assets_by_phase = None
+    if raw_by_phase is not None:
+        assets_by_phase = {0: assets, 1: {}, 2: {}, 3: {}}
+        _all_ph_tasks = [
+            (_ph, _s, (_s, _dfp, cfg.INITIAL_CAPITAL, cfg.timeframe, cfg_dict,
+                       raw_sub.get(_s) if raw_sub else None))
+            for _ph in (1, 2, 3)
+            for _s, _dfp in raw_by_phase[_ph].items()
+        ]
+        if cfg.PARALLEL_PROCESSING and len(_all_ph_tasks) > 1:
+            _n_w_p = cfg.PARALLEL_WORKERS or min(os.cpu_count() or 4, 8)
+            log.info(f"  [Strided-4H] Processing Phases 1-3 ({len(_all_ph_tasks)} tasks in 1 pool, workers={_n_w_p})...")
+            import multiprocessing as mp
+            _mp_ctx_p = mp.get_context('spawn')
+            with ProcessPoolExecutor(max_workers=_n_w_p, mp_context=_mp_ctx_p,
+                                     initializer=_worker_init, initargs=(cfg_dict,)) as _ex_p:
+                _fut_map = {_ex_p.submit(_process_asset_worker, _t): _ph for _ph, _s, _t in _all_ph_tasks}
+                for _fut in as_completed(_fut_map):
+                    _ph = _fut_map[_fut]
+                    try:
+                        _s, _ad, _err, _ = _fut.result()
+                        if not _err and _ad is not None:
+                            assets_by_phase[_ph][_s] = _ad
+                    except Exception:
+                        pass
+        else:
+            for _ph, _s, _t in _all_ph_tasks:
+                _dfp = _t[1]
+                _ad = _load_asset_cache(_s, cfg.timeframe, _dfp, cfg)
+                if _ad is None:
+                    _ad = process_asset(_s, _dfp, current_capital=cfg.INITIAL_CAPITAL,
+                                        sub_df=_t[5])
+                    if _ad is not None:
+                        _save_asset_cache(_s, cfg.timeframe, _dfp, _ad, cfg)
+                if _ad is not None:
+                    assets_by_phase[_ph][_s] = _ad
+        for _ph in (1, 2, 3):
+            log.info(f"  [Strided-4H] Phase {_ph} ready: {len(assets_by_phase[_ph])} assets")
+
     log.info("§4  مصفوفة الارتباط...")
     corr_matrix = precompute_correlations(assets)
     n_pairs = sum(1 for v in corr_matrix.values() if v > cfg.CORRELATION_THRESHOLD)
     log.info(f"  أزواج مرتبطة (ρ>{cfg.CORRELATION_THRESHOLD}): {n_pairs//2}")
 
     log.info("§5  بناء الإشارات (①②④⑤ مُفعَّلة)...")
-    # ══ [FILTER] إعادة تعيين العدّاد قبل البناء ══
     _filter_reset_stats()
-    sigs = build_signals(assets)
-    sigs = deduplicate_signals(sigs)
-
-
-    # ══ [SING-TIMING] تقرير حالة الرنين على الإشارات ══
-    if getattr(CFG, 'SING_TIMING_ENABLED', False):
-        _sng_stats = {"DORMANT": 0, "EMERGING": 0, "ACTIVE": 0,
-                       "DECAYING": 0, "INVALID": 0}
-        for _s in sigs:
-            _ad_s = assets.get(_s.symbol)
-            if _ad_s is None:
+    if assets_by_phase is not None:
+        if CFG.RULE_FILTER_ENABLED:
+            compute_rule_thresholds(assets_by_phase[0])
+        sigs = []
+        for _ph in (0, 1, 2, 3):
+            _ph_assets = assets_by_phase[_ph]
+            if not _ph_assets:
                 continue
-            try:
-                _st, _ = _resonance_state_for_direction(
-                    _ad_s, int(_s.feat_idx), _s.action, CFG
-                )
-                _sng_stats[_st] = _sng_stats.get(_st, 0) + 1
-            except Exception:
-                pass
-        _tot = sum(_sng_stats.values()) or 1
-        log.info(f"  [Sing-Timing] Distribution on signals:")
-        for _st_name, _cnt in _sng_stats.items():
-            log.info(f"    {_st_name:10s}: {_cnt:5d} "
-                     f"({_cnt/_tot*100:.1f}%)")
+            _sp = deduplicate_signals(build_signals(_ph_assets))
+            for _sg in _sp:
+                _sg.phase = _ph
+            if CFG.RULE_FILTER_ENABLED:
+                _sp = filter_signals_rules(_sp, _ph_assets)
+            if CFG.ML_FILTER_ENABLED:
+                _sp = filter_signals_ml(_sp, _ph_assets)
+            log.info(f"  [Strided-4H] Phase {_ph}: {len(_sp):,} signals")
+            sigs.extend(_sp)
+        sigs.sort(key=lambda s: (s.timestamp, -s.score))
+    else:
+        sigs = build_signals(assets)
+        sigs = deduplicate_signals(sigs)
 
-    # ══ [Rule Filter] ══
-    if CFG.RULE_FILTER_ENABLED:
-        compute_rule_thresholds(assets)
-        sigs = filter_signals_rules(sigs, assets)
+        if getattr(CFG, 'SING_TIMING_ENABLED', False):
+            _sng_stats = {"DORMANT": 0, "EMERGING": 0, "ACTIVE": 0,
+                           "DECAYING": 0, "INVALID": 0}
+            for _s in sigs:
+                _ad_s = assets.get(_s.symbol)
+                if _ad_s is None:
+                    continue
+                try:
+                    _st, _ = _resonance_state_for_direction(
+                        _ad_s, int(_s.feat_idx), _s.action, CFG
+                    )
+                    _sng_stats[_st] = _sng_stats.get(_st, 0) + 1
+                except Exception:
+                    pass
+            _tot = sum(_sng_stats.values()) or 1
+            log.info(f"  [Sing-Timing] Distribution on signals:")
+            for _st_name, _cnt in _sng_stats.items():
+                log.info(f"    {_st_name:10s}: {_cnt:5d} "
+                         f"({_cnt/_tot*100:.1f}%)")
 
-    if CFG.ML_FILTER_ENABLED:
-        sigs = filter_signals_ml(sigs, assets)
+        if CFG.RULE_FILTER_ENABLED:
+            compute_rule_thresholds(assets)
+            sigs = filter_signals_rules(sigs, assets)
+
+        if CFG.ML_FILTER_ENABLED:
+            sigs = filter_signals_ml(sigs, assets)
 
     log.info(f"  ✔ {len(sigs):,} إشارة")
 
@@ -10420,7 +11172,7 @@ def run_backtest(cfg):
     log.info(f"  BUY={buy_sigs:,} | SELL={sell_sigs:,} (Λ={cfg.COSMOLOGICAL_CONSTANT})")
 
     log.info("§6  محاكاة المحفظة متعددة المراكز...")
-    trades, equity = simulate_portfolio(sigs, assets, corr_matrix, "backtest")
+    trades, equity = simulate_portfolio(sigs, assets, corr_matrix, "backtest", assets_by_phase=assets_by_phase)
     log.info(f"  ✔ {len(trades):,} صفقة")
 
     m = compute_metrics(trades, equity, cfg.INITIAL_CAPITAL)
@@ -15311,8 +16063,9 @@ def place_pending_entry(exchange, sym: str, side: str, qty: float,
 
     # ══ وضع الأمر النهائي ══
     if _exec_mode == "gtx":
-        _use_mkt = bool(getattr(CFG, 'LIVE_ENTRY_MARKETABLE', False))
+        _use_mkt = bool(getattr(CFG, 'LIVE_ENTRY_MARKETABLE', True))
         if not _use_mkt:
+            # Pure GTX Post-Only Maker path (matches --entry-exec maker)
             try:
                 _t_snap = float(exchange.price_to_precision(sym, target))
                 o = exchange.create_order(
@@ -15411,7 +16164,7 @@ def place_pending_entry(exchange, sym: str, side: str, qty: float,
     except Exception:
         entry_fi = 0
 
-    # ══ [UNIFIED] Respect PO_MAX_WAIT_S cap ══
+    # ══ [UNIFIED / PARITY-PATCH v1] Respect PO_MAX_WAIT_S cap ══
     if getattr(CFG, 'UNIFIED_ENTRY_ENABLED', True):
         _tf_sec_u = CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 3600
         _stage1_bars_u = effective_bars(
@@ -15780,6 +16533,7 @@ def reconcile_symbol_meta(exchange, symbols: List[str]) -> int:
 
 _LV_LAST_EXIT: Dict[str, float] = {}     # sym -> ts of last exit seen by reconcile / cleanup
 _LV_ASSETS: Dict = {}                    # last built assets (set every cycle by run_live)
+_LV_ASSETS_BY_PHASE: Dict[int, Dict] = {0: {}, 1: {}, 2: {}, 3: {}}
 _LV_STATE: Dict = {'recon_immediate': True}
 
 
@@ -16590,6 +17344,7 @@ def _lv_place_pending_entry(*a, **kw):
         try:
             sig = kw.get('sig') if 'sig' in kw else a[4]
             rec['sig_ts'] = int(pd.Timestamp(sig.timestamp).value)
+            rec['phase'] = int(getattr(sig, 'phase', 0) or 0)
             rec['close_idx'] = int(sig.close_idx)
             rec['tunnel_entry_p'] = float(sig.price)
             rec['sig_price'] = float(sig.price)
@@ -16621,7 +17376,9 @@ def _lv_refresh_pending_refs(assets) -> None:
     # tail rolls and "age in bars" never grows. Re-anchor them to the CURRENT AssetData by timestamp.
     from types import SimpleNamespace as _SNS
     for sym, rec in list(_PENDING_ORDERS.items()):
-        ad = (assets or {}).get(sym)
+        _ph_p = int(rec.get('phase', 0) or 0)
+        ad = (_LV_ASSETS_BY_PHASE.get(_ph_p, {}).get(sym)
+              or (assets or {}).get(sym))
         if ad is None:
             continue
         try:
@@ -16681,6 +17438,7 @@ def _lv_promote_pending_to_position(exchange, sym, rec, open_pos_live) -> bool:
         p = open_pos_live[sym]
         if rec.get('close_idx'):
             p['_entry_ci'] = int(rec['close_idx'])
+        p['_phase'] = int(rec.get('phase', 0) or 0)
         _lv_finalize_position(exchange, sym, p, rec.get('ad_ref'))
         # [MFAL] carry the signal-quality vector into the position record
         try:
@@ -16850,7 +17608,7 @@ def _lv_exit_precheck(exchange, sym, pos) -> str:
 def _lv_clip_sl(sig, sym='?') -> None:
     # backtest clips SL (and TP, keeping R:R) to max_sl_frac BEFORE sizing; live did it after.
     try:
-        frac = 0.015 * float(_lv_cfg('SL_WIDEN_MULT', 1.0))
+        frac = float(_lv_cfg('MAX_SL_FRAC', 0.015)) * float(_lv_cfg('SL_WIDEN_MULT', 1.0))
         px = float(sig.price)
         d = abs(px - float(sig.sl))
         if px > 0 and d > px * frac:
@@ -16893,7 +17651,7 @@ def _lv_upgrade_adopted(exchange, sym, pos, ad) -> None:
         sd = float(compute_geodesic_stop(entry, ad, fi, CFG))
         if not np.isfinite(sd) or sd <= 0:
             return
-        frac = 0.015 * float(_lv_cfg('SL_WIDEN_MULT', 1.0))
+        frac = float(_lv_cfg('MAX_SL_FRAC', 0.015)) * float(_lv_cfg('SL_WIDEN_MULT', 1.0))
         sd = min(sd, entry * frac)
         td = sd * float(_lv_cfg('TP_MULT', 1.5))
         if pos['action'] == 'BUY':
@@ -18357,7 +19115,9 @@ def _live_heal_gaps(exchange, sym: str, tf: str, df, tf_sec: int):
         dn["ts"] = pd.to_datetime(dn["ts"], unit="ms", utc=True)
         dn = dn.set_index("ts").astype(float)
         before = len(df)
-        keep = int(_cfg2("LIVE_TAIL_BARS", 8000))
+        _keep_base_g = int(_cfg2("LIVE_TAIL_BARS", 8000))
+        _days_g = int(_cfg2("LIVE_HISTORY_DAYS", 365))
+        keep = max(_keep_base_g * 4, _days_g * 24 + 48) if (getattr(CFG, 'STRIDED_4H_ENABLED', True) and CFG.timeframe == "4h") else _keep_base_g
         m = pd.concat([df, dn])
         m = m[~m.index.duplicated(keep="last")].sort_index().tail(keep)
         log.warning(f"[GapHeal] {sym}: gap after "
@@ -18469,7 +19229,8 @@ class _UniverseRefresher:
             return False
         held = list(open_pos_live.keys())
         days = int(_cfg2("LIVE_HISTORY_DAYS", 365))
-        tf = cfg.timeframe
+        _is_strided_u = bool(getattr(cfg, 'STRIDED_4H_ENABLED', True) and cfg.timeframe == "4h")
+        tf = "1h" if _is_strided_u else cfg.timeframe
         self.res, self.err = None, None
 
         def _job():
@@ -18500,7 +19261,9 @@ class _UniverseRefresher:
             log.warning(f"[Universe] refresh failed ({err}); retry later")
             return None
         syms, data = res
-        keep = int(_cfg2("LIVE_TAIL_BARS", 8000))
+        _keep_base = int(_cfg2("LIVE_TAIL_BARS", 8000))
+        _days_u = int(_cfg2("LIVE_HISTORY_DAYS", 365))
+        keep = max(_keep_base * 4, _days_u * 24 + 48) if (getattr(CFG, 'STRIDED_4H_ENABLED', True) and CFG.timeframe == "4h") else _keep_base
         merged: Dict = {}
         for s, df in data.items():
             if df is None or not len(df):
@@ -19655,8 +20418,12 @@ def run_live(cfg, exchange):
     # 365 days on 1h ≈ 8760 bars — enough for stable K=11 clustering.
     # Startup cost: ~5–8 minutes for 50 symbols. One-time only.
     _live_history_days = int(getattr(CFG, 'LIVE_HISTORY_DAYS', 365))
-    cached_data = fetch_all(top_syms, exchange, cfg.timeframe,
-                        days=int(getattr(CFG, 'LIVE_HISTORY_DAYS', 365)),
+    _strided_live = bool(getattr(CFG, 'STRIDED_4H_ENABLED', True) and cfg.timeframe == "4h")
+    _fetch_tf_live = "1h" if _strided_live else cfg.timeframe
+    if _strided_live:
+        log.info("🔀 [Strided-4H] Live running 4-phase 4h streams on 1h candles (hourly scan!)")
+    cached_data = fetch_all(top_syms, exchange, _fetch_tf_live,
+                        days=_live_history_days,
                         workers=5)
 
     # [ccxt 4.x FIX] Prefetch leverage tiers for all live symbols
@@ -19671,7 +20438,7 @@ def run_live(cfg, exchange):
     if _missing:
         log.info(f"[State] {len(_missing)} held symbols not in universe — adding")
         top_syms = list(top_syms) + _missing
-        _extra_data = fetch_all(_missing, exchange, cfg.timeframe, days=_live_history_days, workers=3)
+        _extra_data = fetch_all(_missing, exchange, _fetch_tf_live, days=_live_history_days, workers=3)
         cached_data.update(_extra_data)
         log.info(f"[State] Added: {_missing}")
 
@@ -19850,45 +20617,20 @@ def run_live(cfg, exchange):
             # ══ [LIVE CACHE] track last_closed per symbol ══
             _current_last_closed: Dict[str, int] = {}
 
-            _tf_sec_local = CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 3600
+            _tf_sec_local = 3600 if _strided_live else (CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 3600)
             _smart = getattr(CFG, 'SMART_OHLCV_ENABLED', True)
             _ohlcv_fetched = 0
             _ohlcv_skipped = 0
 
-            # ══ [PERF-FIX] Two-phase: serial OHLCV + parallel process_asset ══
-            # Phase 1 (serial): rate-limited OHLCV fetch + cache lookups.
-            #   The exchange throttles, so parallelizing this adds no value.
-            #   Fast: ~200ms per symbol even on cache miss.
-            # Phase 2 (parallel): process_asset for all cache misses.
-            #   This is 95% of the block (KMeans + kernels). sklearn KMeans
-            #   releases the GIL → 3-4x speedup with 4 workers.
-            _to_retrain = []
+            # ══ [PHASE 1] Fetch 1h (or main TF) candles when a new bar opens ══
             _need_fetch_syms = []
             for sym in top_syms:
                 if sym not in cached_data: continue
                 if _smart and not _needs_ohlcv_refresh(cached_data[sym], _tf_sec_local):
                     _ohlcv_skipped += 1
-                    _lc_ts = _last_closed_bar_ts(cached_data[sym], _tf_sec_local)
-                    _current_last_closed[sym] = _lc_ts
-                    ad = _live_cache_get(sym, cfg.timeframe, _lc_ts)
-                    if ad is not None:
-                        assets[sym] = ad
-                        continue
-                    if _degenerate_get(sym, cfg.timeframe, _lc_ts):
-                        continue
-                    if _degenerate_banned(sym):
-                        continue
-                    _min_bars = int(getattr(CFG, 'LIVE_MIN_BARS_FOR_PROCESS', 2000))
-                    if len(cached_data[sym]) < _min_bars:
-                        log.debug(f"[Warmup] {sym} has "
-                                  f"{len(cached_data[sym])} bars "
-                                  f"(< {_min_bars}) — skip")
-                        continue
-                    _to_retrain.append((sym, _lc_ts))
                 else:
                     _need_fetch_syms.append(sym)
 
-            # ══ [PHASE 1] Parallel OHLCV fetch on candle-close cycles ══
             if _need_fetch_syms:
                 _t_oh = time.time()
                 _fetched_map = {}
@@ -19901,7 +20643,7 @@ def run_live(cfg, exchange):
                 def _fetch_sym_ohlcv(_s):
                     try:
                         _nc = _live_fetch_candles(
-                            exchange, _s, cfg.timeframe, cached_data[_s], _tf_sec_local
+                            exchange, _s, _fetch_tf_live, cached_data[_s], _tf_sec_local
                         )
                         return (_s, _nc, None)
                     except Exception as _fe:
@@ -19917,8 +20659,8 @@ def run_live(cfg, exchange):
                         _fetched_map[_r[0]] = (_r[1], _r[2])
 
                 _defer_heal = (len(_need_fetch_syms) > 10)
-                _keep = int(getattr(CFG, 'LIVE_TAIL_BARS', 8000))
-                _min_bars = int(getattr(CFG, 'LIVE_MIN_BARS_FOR_PROCESS', 2000))
+                _keep_base = int(getattr(CFG, 'LIVE_TAIL_BARS', 8000))
+                _keep = max(_keep_base * 4, _live_history_days * 24 + 48) if _strided_live else _keep_base
                 for sym in _need_fetch_syms:
                     new_candles, _ferr = _fetched_map.get(sym, (None, None))
                     if _ferr is not None or not new_candles:
@@ -19936,32 +20678,56 @@ def run_live(cfg, exchange):
                         ].sort_index().tail(_keep))
                         if not _defer_heal:
                             cached_data[sym] = _live_heal_gaps(
-                                exchange, sym, cfg.timeframe, cached_data[sym], _tf_sec_local)
-
-                        _lc_ts = _last_closed_bar_ts(cached_data[sym], _tf_sec_local)
-                        _current_last_closed[sym] = _lc_ts
-
-                        ad = _live_cache_get(sym, cfg.timeframe, _lc_ts)
-                        if ad is not None:
-                            assets[sym] = ad
-                            continue
-                        if _degenerate_get(sym, cfg.timeframe, _lc_ts):
-                            continue
-                        if _degenerate_banned(sym):
-                            log.debug(f"[Degenerate-Ban] {sym} skipped "
-                                      f"(streak={_DEGENERATE_STREAK.get(sym, 0)})")
-                            continue
-                        if len(cached_data[sym]) < _min_bars:
-                            log.debug(f"[Warmup] {sym} has "
-                                      f"{len(cached_data[sym])} bars "
-                                      f"(< {_min_bars}) — skip")
-                            continue
-                        _to_retrain.append((sym, _lc_ts))
+                                exchange, sym, _fetch_tf_live, cached_data[sym], _tf_sec_local)
                     except Exception as e:
                         log.warning(f"فشل التحديث اللحظي لـ {sym}: {e}")
                 if len(_need_fetch_syms) > 5:
                     log.info(f"[ParallelOHLCV] {_ohlcv_fetched}/{len(_need_fetch_syms)} "
                              f"fetched in {time.time()-_t_oh:.2f}s (workers={_oh_workers})")
+
+            # ══ [STRIDED-4H] Determine active phase & phases needed by open positions ══
+            if _strided_live:
+                _active_phase = _strided_active_phase(cached_data)
+                _phases_needed = [_active_phase]
+                if loop_iter == 1:
+                    _phases_needed = [0, 1, 2, 3]
+                else:
+                    for _p_op in open_pos_live.values():
+                        _oph = int(_p_op.get('_phase', 0) or 0)
+                        if _oph not in _phases_needed:
+                            _phases_needed.append(_oph)
+            else:
+                _active_phase = 0
+                _phases_needed = [0]
+
+            _min_bars = int(getattr(CFG, 'LIVE_MIN_BARS_FOR_PROCESS', 2000))
+            _to_retrain = []
+            _df_retrain_map = {}
+
+            for _ph in _phases_needed:
+                _tf_key = f"4h_p{_ph}" if _strided_live else cfg.timeframe
+                for sym in top_syms:
+                    if sym not in cached_data:
+                        continue
+                    _df_src = (
+                        _resample_1h_to_strided_4h(cached_data[sym], _ph, is_live=True)
+                        if _strided_live else cached_data[sym]
+                    )
+                    if _df_src is None or len(_df_src) < _min_bars:
+                        continue
+                    _lc_ts = _last_closed_bar_ts(_df_src, 14400 if _strided_live else _tf_sec_local)
+                    if _ph == _active_phase:
+                        _current_last_closed[sym] = _lc_ts
+                    ad = _live_cache_get(sym, _tf_key, _lc_ts)
+                    if ad is not None:
+                        _LV_ASSETS_BY_PHASE[_ph][sym] = ad
+                        if _ph == _active_phase:
+                            assets[sym] = ad
+                        continue
+                    if _degenerate_get(sym, _tf_key, _lc_ts) or _degenerate_banned(sym):
+                        continue
+                    _to_retrain.append((sym, _ph, _tf_key, _lc_ts))
+                    _df_retrain_map[(sym, _ph)] = _df_src
 
             # ══ [PHASE 2] Parallel retrain with KMeans model reuse ══
             if _to_retrain:
@@ -19975,98 +20741,80 @@ def run_live(cfg, exchange):
                 _km_ttl = float(getattr(CFG, 'LIVE_KM_CACHE_HOURS', 12.0)) * 3600.0
                 _now_km = time.time()
                 _km_snap = {}
-                for _s, _ in _to_retrain:
-                    _ke = _LIVE_KM_CACHE.get(_s)
+                for _s, _ph, _, _ in _to_retrain:
+                    _ke = _LIVE_KM_CACHE.get((_s, _ph))
                     if _ke is not None and (_now_km - float(_ke.get('ts', 0.0))) < _km_ttl:
-                        _km_snap[_s] = _ke.get('km')
+                        _km_snap[(_s, _ph)] = _ke.get('km')
 
                 def _run_retrain_one(_sym, _df_s, _km_cached):
-                    _used_cached = False
                     if _km_cached is not None:
-                        _ad = process_asset(
-                            _sym, _df_s,
-                            km_ext=_km_cached,
-                            current_capital=cap_live,
-                        )
+                        _ad = process_asset(_sym, _df_s, km_ext=_km_cached, current_capital=cap_live)
                         if _ad is not None:
-                            _used_cached = True
-                            return _ad, _used_cached
-                    _ad = process_asset(
-                        _sym, _df_s,
-                        current_capital=cap_live,
-                    )
+                            return _ad, True
+                    _ad = process_asset(_sym, _df_s, current_capital=cap_live)
                     return _ad, False
 
                 if _n_w > 1:
                     _t_rt = time.time()
-                    _cache_snap = {s: cached_data[s] for s, _ in _to_retrain}
-
-                    def _do_retrain(_sym, _lc_ts):
+                    def _do_retrain(_sym, _ph, _tf_k, _lc_ts):
                         try:
                             _ad, _used_c = _run_retrain_one(
-                                _sym, _cache_snap[_sym], _km_snap.get(_sym)
+                                _sym, _df_retrain_map[(_sym, _ph)], _km_snap.get((_sym, _ph))
                             )
-                            return (_sym, _lc_ts, _ad, _used_c, None)
+                            return (_sym, _ph, _tf_k, _lc_ts, _ad, _used_c, None)
                         except Exception as _e:
-                            return (_sym, _lc_ts, None, False, str(_e))
+                            return (_sym, _ph, _tf_k, _lc_ts, None, False, str(_e))
 
-                    log.info(f"[ParallelRetrain] {len(_to_retrain)} "
-                             f"symbols, {_n_w} workers (km_cached={len(_km_snap)})")
+                    log.info(f"[ParallelRetrain] {len(_to_retrain)} jobs "
+                             f"(phase={_active_phase}), {_n_w} workers (km_cached={len(_km_snap)})")
                     with ThreadPoolExecutor(max_workers=_n_w) as _ex:
-                        _futs = [_ex.submit(_do_retrain, s, lc)
-                                 for s, lc in _to_retrain]
+                        _futs = [_ex.submit(_do_retrain, s, ph, tk, lc)
+                                 for s, ph, tk, lc in _to_retrain]
                         for _f in as_completed(_futs):
-                            _live_keepalive(exchange, open_pos_live, assets,
-                                            cap_live, corr_cache)
+                            _live_keepalive(exchange, open_pos_live, assets, cap_live, corr_cache)
                             try:
-                                _sym, _lc_ts, _ad, _used_c, _err = _f.result()
+                                _sym, _ph, _tf_k, _lc_ts, _ad, _used_c, _err = _f.result()
                             except Exception as _e:
-                                log.warning(
-                                    f"[ParallelRetrain] future failed: {_e}")
+                                log.warning(f"[ParallelRetrain] future failed: {_e}")
                                 continue
                             if _err:
-                                log.warning(
-                                    f"[ParallelRetrain] {_sym}: {_err}")
+                                log.warning(f"[ParallelRetrain] {_sym} p{_ph}: {_err}")
                                 continue
                             if _ad is not None:
-                                _live_cache_put(_sym, cfg.timeframe,
-                                                _lc_ts, _ad)
+                                _live_cache_put(_sym, _tf_k, _lc_ts, _ad)
                                 if not _used_c and getattr(_ad, 'km', None) is not None:
-                                    _LIVE_KM_CACHE[_sym] = {
-                                        'km': _ad.km,
-                                        'k': int(_ad.dynamic_k),
-                                        'ts': time.time(),
+                                    _LIVE_KM_CACHE[(_sym, _ph)] = {
+                                        'km': _ad.km, 'k': int(_ad.dynamic_k), 'ts': time.time(),
                                     }
                                 _DEGENERATE_STREAK.pop(_sym, None)
-                                assets[_sym] = _ad
+                                _LV_ASSETS_BY_PHASE[_ph][_sym] = _ad
+                                if _ph == _active_phase:
+                                    assets[_sym] = _ad
                             else:
-                                _degenerate_put(_sym, cfg.timeframe, _lc_ts)
+                                _degenerate_put(_sym, _tf_k, _lc_ts)
                     _el = time.time() - _t_rt
-                    log.info(f"[ParallelRetrain] done in {_el:.1f}s "
-                             f"({_el/max(len(_to_retrain),1):.2f}s/sym)")
+                    log.info(f"[ParallelRetrain] done in {_el:.1f}s")
                 else:
-                    for _sym, _lc_ts in _to_retrain:
-                        _live_keepalive(exchange, open_pos_live, assets,
-                                        cap_live, corr_cache)
+                    for _sym, _ph, _tf_k, _lc_ts in _to_retrain:
+                        _live_keepalive(exchange, open_pos_live, assets, cap_live, corr_cache)
                         try:
                             _ad, _used_c = _run_retrain_one(
-                                _sym, cached_data[_sym], _km_snap.get(_sym)
+                                _sym, _df_retrain_map[(_sym, _ph)], _km_snap.get((_sym, _ph))
                             )
                             if _ad is not None:
-                                _live_cache_put(_sym, cfg.timeframe,
-                                                _lc_ts, _ad)
+                                _live_cache_put(_sym, _tf_k, _lc_ts, _ad)
                                 if not _used_c and getattr(_ad, 'km', None) is not None:
-                                    _LIVE_KM_CACHE[_sym] = {
-                                        'km': _ad.km,
-                                        'k': int(_ad.dynamic_k),
-                                        'ts': time.time(),
+                                    _LIVE_KM_CACHE[(_sym, _ph)] = {
+                                        'km': _ad.km, 'k': int(_ad.dynamic_k), 'ts': time.time(),
                                     }
                                 _DEGENERATE_STREAK.pop(_sym, None)
-                                assets[_sym] = _ad
+                                _LV_ASSETS_BY_PHASE[_ph][_sym] = _ad
+                                if _ph == _active_phase:
+                                    assets[_sym] = _ad
                             else:
-                                _degenerate_put(_sym, cfg.timeframe, _lc_ts)
+                                _degenerate_put(_sym, _tf_k, _lc_ts)
                         except Exception as _e:
-                            log.warning(f"فشل retrain {_sym}: {_e}")
+                            log.warning(f"فشل retrain {_sym} p{_ph}: {_e}")
 
             # ══ [DIAG] Loudly report when assets ends up empty ══
             # Helps debug the "pool too small" cascade in one line.
@@ -20094,7 +20842,7 @@ def run_live(cfg, exchange):
                     )
 
             # ══ [LIVE CACHE] prune stale + report stats ══
-            if _current_last_closed:
+            if _current_last_closed and not _strided_live:
                 _removed = _live_cache_prune_stale(_current_last_closed)
                 if _removed > 0:
                     log.debug(f"[LiveCache] pruned {_removed} stale entries")
@@ -20158,7 +20906,9 @@ def run_live(cfg, exchange):
                 # ══ [MON-FALLBACK] Monitor even if `ad` unavailable ══
                 # Physics-based exits (Apex, Topo-Div) require `ad`.
                 # SL/TP/Liq/MaxHold/Trailing work without it (ticker only).
-                ad = assets.get(sym)
+                _pos_ph_l = int(pos.get('_phase', 0) or 0)
+                ad = (_LV_ASSETS_BY_PHASE.get(_pos_ph_l, {}).get(sym)
+                      if _strided_live else assets.get(sym)) or assets.get(sym)
 
                 # ══ [LAYER 4] Always prefer live ticker for SL/TP/Liq ══
                 # ad.closes[-1] is only refreshed when a new bar opens.
@@ -20863,9 +21613,13 @@ def run_live(cfg, exchange):
                     and 'assets' in dir()
                     and assets):
                 try:
-                    _opp_sigs = deduplicate_signals(
-                        build_signals(assets, mode=cfg.mode)
-                    )
+                    _opp_sigs = []
+                    _opp_phs = ({int(p.get('_phase', 0) or 0) for p in open_pos_live.values()}
+                                if _strided_live else {0})
+                    for _oph in _opp_phs:
+                        _oa = _LV_ASSETS_BY_PHASE.get(_oph, {}) if _strided_live else assets
+                        if _oa:
+                            _opp_sigs.extend(deduplicate_signals(build_signals(_oa, mode=cfg.mode)))
                     for _sig_o in _opp_sigs:
                         if _sig_o.symbol not in open_pos_live:
                             continue
@@ -20888,9 +21642,13 @@ def run_live(cfg, exchange):
                     and 'assets' in dir()
                     and assets):
                 try:
-                    _be_opp_sigs = deduplicate_signals(
-                        build_signals(assets, mode=cfg.mode)
-                    )
+                    _be_opp_sigs = []
+                    _be_phs = ({int(p.get('_phase', 0) or 0) for p in open_pos_live.values()}
+                               if _strided_live else {0})
+                    for _bph in _be_phs:
+                        _ba = _LV_ASSETS_BY_PHASE.get(_bph, {}) if _strided_live else assets
+                        if _ba:
+                            _be_opp_sigs.extend(deduplicate_signals(build_signals(_ba, mode=cfg.mode)))
                     for _sig_be in _be_opp_sigs:
                         _be_sym = _sig_be.symbol
                         if _be_sym not in open_pos_live:
@@ -21018,6 +21776,7 @@ def run_live(cfg, exchange):
 
             # [REV-FIX v1] reversal mode: keep scanning/registering even when all slots
             # are taken - slots are enforced at FILL time (like the backtest)
+            # ══ [PARITY-PATCH v1] Track latest closed bar across assets ══
             _latest_bar_key = None
             try:
                 _max_bar_ep = 0
@@ -21030,10 +21789,13 @@ def run_live(cfg, exchange):
                         if _ep_i > _max_bar_ep:
                             _max_bar_ep = _ep_i
                 if _max_bar_ep > 0:
-                    _latest_bar_key = f"__BAR__|{_max_bar_ep}"
+                    _latest_bar_key = (f"__BAR__|p{_active_phase}|{_max_bar_ep}"
+                                       if _strided_live else f"__BAR__|{_max_bar_ep}")
             except Exception:
                 _latest_bar_key = None
 
+            # If slots are ALREADY full when a closed bar arrives, lock that bar
+            # so later early exits don't re-enter stale signals mid-candle.
             if (getattr(CFG, 'LIVE_SINGLE_PASS_PER_BAR', True)
                     and _latest_bar_key is not None
                     and len(open_pos_live) >= effective_max
@@ -21048,6 +21810,8 @@ def run_live(cfg, exchange):
                 # [Filter] إعادة التعيين في كل دورة live (عدّاد دوري)
                 _filter_reset_stats()
                 sigs = deduplicate_signals(build_signals(assets, mode=cfg.mode))
+                for _sg_ph in sigs:
+                    _sg_ph.phase = int(_active_phase)
 
                 # ══ [Rule Filter — Live] ══
                 if CFG.RULE_FILTER_ENABLED:
@@ -21141,9 +21905,12 @@ def run_live(cfg, exchange):
                     key=lambda s: (s.timestamp, s.score),
                     reverse=True,
                 )
-                if (getattr(CFG, 'LIVE_SINGLE_PASS_PER_BAR', True)
-                        and _latest_bar_key is not None
-                        and _latest_bar_key in _LIVE_CONSUMED_SIGNALS):
+                _bar_already_done = (
+                    getattr(CFG, 'LIVE_SINGLE_PASS_PER_BAR', True)
+                    and _latest_bar_key is not None
+                    and _latest_bar_key in _LIVE_CONSUMED_SIGNALS
+                )
+                if _bar_already_done:
                     _ordered_sigs = []
 
                 for sig in _ordered_sigs:
@@ -21152,6 +21919,7 @@ def run_live(cfg, exchange):
                     if _is_live_signal_consumed(sym, sig):
                         continue
 
+                    # ══ [PARITY-PATCH v1] Bar-close staleness gate ══
                     try:
                         _tf_sec_sg = CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 3600
                         _sig_ts_u = pd.Timestamp(sig.timestamp)
@@ -21161,17 +21929,23 @@ def run_live(cfg, exchange):
                         _max_age_s = float(getattr(CFG, 'LIVE_SIGNAL_MAX_AGE_S', 0.0) or 0.0)
                         if _max_age_s <= 0.0:
                             _po_w_s = float(getattr(CFG, 'PO_MAX_WAIT_S', 0.0) or 0.0)
-                            _max_age_s = _po_w_s if _po_w_s > 0.0 else 300.0
+                            if _po_w_s > 0.0:
+                                _max_age_s = _po_w_s
+                            elif getattr(CFG, 'LIVE_ENTRY_MARKETABLE', True):
+                                _max_age_s = 300.0
+                            else:
+                                _max_age_s = float(_tf_sec_sg)
                         _sig_age_s = time.time() - _bar_close_ep
                         if _sig_age_s > _max_age_s:
                             _mark_live_signal_consumed(sym, sig)
                             _save_live_consumed_signals()
-                            log.info(f"[LiveParity] {sym} {sig.action} stale "
+                            log.info(f"[Parity] {sym} {sig.action} stale "
                                      f"({_sig_age_s:.0f}s > {_max_age_s:.0f}s) — skipped")
                             continue
                     except Exception:
                         pass
 
+                    # ══ [EARLY-SKIP] قبل أي حساب فيزيائي ══
                     if sym in _WATCHED_SIGNALS:
                         log.debug(f"[Watch] {sym} already watched — skip")
                         continue
@@ -21180,6 +21954,7 @@ def run_live(cfg, exchange):
                                   f"pending — skip signal")
                         continue
 
+                    # احتساب التعرّض الإجمالي (مراكز + معلّقات + مُراقَبة)
                     _total_exposure = (len(open_pos_live)
                                        + len(_PENDING_ORDERS)
                                        + len(_WATCHED_SIGNALS))
@@ -21202,7 +21977,10 @@ def run_live(cfg, exchange):
                     if CFG.REENTRY_COOLDOWN_ENABLED:
                         _last_t = max(last_exit_time.get(sym, -1e18), _LV_LAST_EXIT.get(sym, -1e18))
                         _tf_sec_cd = CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 3600
-                        _cd_secs = CFG.REENTRY_COOLDOWN_BARS * _tf_sec_cd
+                        if _strided_live and float(getattr(CFG, 'STRIDED_4H_COOLDOWN_HOURS', 0.0) or 0.0) > 0.0:
+                            _cd_secs = float(CFG.STRIDED_4H_COOLDOWN_HOURS) * 3600.0
+                        else:
+                            _cd_secs = CFG.REENTRY_COOLDOWN_BARS * _tf_sec_cd
                         _elapsed = time.time() - _last_t
                         if _elapsed < _cd_secs:
                             log.debug(f"[Cooldown] {sym} blocked "
@@ -21222,14 +22000,17 @@ def run_live(cfg, exchange):
                         
                     ad = assets[sym]
 
-                    if len(ad.closes) >= 2:
+                    # ══ [PARITY-PATCH v1] Direction/momentum drift guard ══
+                    if (getattr(CFG, 'PARITY_STRICT_BACKTEST', True)
+                            and getattr(CFG, 'LIVE_ENTRY_MARKETABLE', True)
+                            and len(ad.closes) >= 2):
                         _sv_ok, _sv_rsn = signal_still_valid(
                             ad, sig, len(ad.closes) - 1, max_age_bars=2
                         )
                         if not _sv_ok:
                             _mark_live_signal_consumed(sym, sig)
                             _save_live_consumed_signals()
-                            log.info(f"[LiveParity] {sym} {sig.action} drifted: {_sv_rsn}")
+                            log.info(f"[Parity] {sym} {sig.action} drifted: {_sv_rsn}")
                             continue
 
                     _lv_clip_sl(sig, sym)
@@ -21740,6 +22521,7 @@ def run_live(cfg, exchange):
                     except Exception as e:
                         log.error(f"[Entry] {sym} exception: {e}")
 
+                # ══ [PARITY-PATCH v1] Mark bar completed after single evaluation pass ══
                 if (getattr(CFG, 'LIVE_SINGLE_PASS_PER_BAR', True)
                         and _ordered_sigs
                         and _latest_bar_key is not None
@@ -22211,11 +22993,18 @@ def main():
     p.add_argument("--mfal-weights", type=str, default=None,
                    help="Path to MFAL weights JSON")
     p.add_argument("--entry-exec", choices=["marketable", "maker"], default=None,
-                   help="[LiveParity] Entry execution mode in live/testnet (default: maker)")
+                   help="[Parity] Entry execution mode for BOTH backtest & live "
+                        "(default: marketable)")
+    p.add_argument("--no-strict-parity", action="store_true",
+                   help="[Parity] Disable strict backtest/live parity fixes")
     p.add_argument("--allow-bar-cascade", action="store_true",
-                   help="[LiveParity] Allow live to cascade into next signals of same bar")
+                   help="[Parity] Allow live to cascade into next signals of same bar")
     p.add_argument("--live-signal-max-age-s", type=float, default=None,
-                   help="[LiveParity] Max age in seconds after bar close to accept live signal")
+                   help="[Parity] Max age in seconds after bar close to accept live signal")
+    p.add_argument("--no-strided-4h", action="store_true",
+                   help="[Strided-4H] Disable 4-phase 4h streams (use standard 4h)")
+    p.add_argument("--strided-cooldown-hours", type=float, default=None,
+                   help="[Strided-4H] Cross-phase re-entry cooldown in hours (default 4.0)")
     args = p.parse_args()
 
     # ══ [MFAL] CLI wiring ══
@@ -22490,12 +23279,33 @@ def main():
         CFG.RULE_MIN_SCORE = int(args.rule_min_score)
     if args.max_notional is not None:
         CFG.MAX_ABS_NOTIONAL = float(args.max_notional)
+    if getattr(args, "no_strict_parity", False):
+        CFG.PARITY_STRICT_BACKTEST = False
+        log.warning("[Parity] PARITY_STRICT_BACKTEST DISABLED")
     if getattr(args, "allow_bar_cascade", False):
         CFG.LIVE_SINGLE_PASS_PER_BAR = False
+        log.warning("[Parity] LIVE_SINGLE_PASS_PER_BAR DISABLED (cascade allowed)")
     if getattr(args, "entry_exec", None) is not None:
         CFG.LIVE_ENTRY_MARKETABLE = (args.entry_exec == "marketable")
     if getattr(args, "live_signal_max_age_s", None) is not None:
         CFG.LIVE_SIGNAL_MAX_AGE_S = float(args.live_signal_max_age_s)
+    if getattr(args, "no_strided_4h", False):
+        CFG.STRIDED_4H_ENABLED = False
+        log.info("[Strided-4H] DISABLED via --no-strided-4h")
+    if getattr(args, "strided_cooldown_hours", None) is not None:
+        CFG.STRIDED_4H_COOLDOWN_HOURS = float(args.strided_cooldown_hours)
+    if CFG.STRIDED_4H_ENABLED and CFG.timeframe == "4h":
+        _need_cache = max(200, int(CFG.n_assets * 5))
+        if CFG.LIVE_ASSET_CACHE_MAX < _need_cache:
+            CFG.LIVE_ASSET_CACHE_MAX = _need_cache
+        log.info(
+            f"[Strided-4H] ENABLED | 4 phases (00/01/02/03 UTC) on 1h data | "
+            f"cooldown={CFG.STRIDED_4H_COOLDOWN_HOURS:.1f}h | "
+            f"live_cache_max={CFG.LIVE_ASSET_CACHE_MAX}"
+        )
+    log.info(f"[Parity] strict={CFG.PARITY_STRICT_BACKTEST} "
+             f"entry_exec={'marketable' if CFG.LIVE_ENTRY_MARKETABLE else 'maker'} "
+             f"single_pass_bar={CFG.LIVE_SINGLE_PASS_PER_BAR}")
 
     if args.no_dynamic_trail:
         CFG.TRAIL_DYNAMIC = False

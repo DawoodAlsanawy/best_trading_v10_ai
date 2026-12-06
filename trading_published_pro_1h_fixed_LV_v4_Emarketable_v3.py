@@ -318,7 +318,7 @@ class Config:
     MAX_CONCURRENT_ASSETS: int   = 3   # [ABL6] 5 -> 3
     CORRELATION_THRESHOLD: float = 0.70
 
-    MAX_HOLD_BARS: int = 7
+    MAX_HOLD_BARS: int = 15
 
     TOPO_DIV_THRESHOLD: float = 0.05
 
@@ -729,6 +729,9 @@ class Config:
     #     somehow fails to fill within the wait window
     PO_EXIT_APEX_URGENT: bool = True
     PO_EXIT_APEX_MARKET_FALLBACK: bool = True
+    PO_EXIT_MAXHOLD_URGENT: bool = True
+    PO_EXIT_MAXHOLD_MARKET_FALLBACK: bool = True
+    PO_EXIT_CROSS_BUFFER_BPS: float = 25.0
     # ══ [BACKTEST↔LIVE PARITY] ══
     # When True, backtest behaves like live:
     #   - Uses the same entry timeout as live (PO_MAX_WAIT_S seconds)
@@ -3245,11 +3248,13 @@ def _exit_is_taker(exit_rsn: str) -> bool:
     r = str(exit_rsn or "")
     _apex_urgent = bool(getattr(CFG, 'PO_EXIT_APEX_URGENT', True))
     _apex_match = _apex_urgent and (("Apex" in r) or ("Topo-Div" in r))
+    _maxhold_urgent = bool(getattr(CFG, 'PO_EXIT_MAXHOLD_URGENT', True))
+    _maxhold_match = _maxhold_urgent and ("MaxHold" in r)
     # [BEEsc-FIX] "BEEsc-breakeven" تخرج عند entry → تعبر السبريد
     # → taker (بالضبط مثل Hard TP)
     if (("Emergency" in r) or ("Hard TP" in r)
             or ("BEEsc-breakeven" in r)
-            or ("LiqProximity" in r) or _apex_match):
+            or ("LiqProximity" in r) or _apex_match or _maxhold_match):
         return True
     return False
 
@@ -12373,10 +12378,13 @@ def execute_post_only(exchange, symbol: str, side: str, qty: float,
             if _fixed:
                 target = float(fixed_target)
             elif cross_spread:
-                # Marketable limit — cross the spread for immediate fill.
-                # SELL exits: at best_bid. BUY exits: at best_ask.
-                _base = last_ask if side == 'buy' else last_bid
-                target = float(_base)
+                # Marketable limit — cross the spread with protective buffer for immediate fill.
+                _cbuf = float(getattr(CFG, 'PO_EXIT_CROSS_BUFFER_BPS', 25.0)) * 1e-4
+                _base = (last_ask * (1.0 + _cbuf)) if side == 'buy' else (last_bid * (1.0 - _cbuf))
+                try:
+                    target = float(exchange.price_to_precision(symbol, _base))
+                except Exception:
+                    target = float(_base)
             else:
                 _base = last_bid if side == 'buy' else last_ask
                 if (getattr(CFG, 'PO_USE_TICK_PENETRATION', True)
@@ -12516,7 +12524,8 @@ def execute_post_only(exchange, symbol: str, side: str, qty: float,
         if fill_ratio < 0.98 and fallback_market and remaining > 0:
             try:
                 mp = last_ask if side == 'buy' else last_bid
-                o = exchange.create_order(symbol, 'market', side, remaining)
+                _fp_rem = {'reduceOnly': True} if reduce_only else {}
+                o = exchange.create_order(symbol, 'market', side, remaining, None, params=_fp_rem)
                 fp = float(o.get('average') or mp)
                 total_cost += fp * remaining
                 total_filled += remaining
@@ -20959,16 +20968,19 @@ def run_live(cfg, exchange):
                 try:
                     s = 'sell' if pos['action'] == 'BUY' else 'buy'
 
-                    # [APEX-PARITY] Apex/Topo-Div urgent when enabled
+                    # [APEX & MAXHOLD PARITY] Marketable exits when enabled
                     _apex_urgent_lv = bool(getattr(
                         CFG, 'PO_EXIT_APEX_URGENT', True))
+                    _maxhold_urgent_lv = bool(getattr(
+                        CFG, 'PO_EXIT_MAXHOLD_URGENT', True))
                     _urgent = (
                         'Emergency' in rsn
                         or 'Hard TP' in rsn
-                        or 'BEEsc-breakeven' in rsn   # ← NEW
+                        or 'BEEsc-breakeven' in rsn
                         or 'LiqProximity' in rsn
                         or (_apex_urgent_lv and (
                             ('Apex' in rsn) or ('Topo-Div' in rsn)))
+                        or (_maxhold_urgent_lv and ('MaxHold' in rsn))
                     )
 
                     _exit_ok = False
@@ -20997,11 +21009,16 @@ def run_live(cfg, exchange):
                             if _urgent
                             else int(CFG.PO_EXIT_MAX_WAIT_S)
                         )
-                        # [APEX-PARITY + SL-SAFETY] Market fallback for Apex/Topo-Div & Emergency SL
+                        # [APEX + MAXHOLD + SL SAFETY] Market fallback for urgent marketable exits
                         _apex_fallback = (
                             bool(getattr(CFG,
                                 'PO_EXIT_APEX_MARKET_FALLBACK', True))
                             and (('Apex' in rsn) or ('Topo-Div' in rsn))
+                        )
+                        _maxhold_fallback = (
+                            bool(getattr(CFG,
+                                'PO_EXIT_MAXHOLD_MARKET_FALLBACK', True))
+                            and ('MaxHold' in rsn)
                         )
                         _sl_fallback = (
                             bool(getattr(CFG, 'PO_EXIT_FALLBACK_MARKET', True))
@@ -21010,7 +21027,7 @@ def run_live(cfg, exchange):
                         result = execute_post_only(
                             exchange, sym, s, pos['qty'],
                             max_wait_s=_wait,
-                            fallback_market=(_apex_fallback or _sl_fallback),
+                            fallback_market=(_apex_fallback or _maxhold_fallback or _sl_fallback),
                             cross_spread=_cross,
                             reduce_only=True,
                         )
@@ -23054,11 +23071,11 @@ def main():
                     "(NOT recommended: live may fail to exit Apex)")
     else:
         log.info(
-            f"[Apex-Parity] ENABLED | urgent="
-            f"{CFG.PO_EXIT_APEX_URGENT} "
-            f"market_fallback={CFG.PO_EXIT_APEX_MARKET_FALLBACK} "
-            f"(Apex/Topo-Div → taker exits in backtest, "
-            f"marketable+fallback in live)"
+            f"[Exit-Parity] Apex={CFG.PO_EXIT_APEX_URGENT} "
+            f"MaxHold={CFG.PO_EXIT_MAXHOLD_URGENT} "
+            f"cross_buf={CFG.PO_EXIT_CROSS_BUFFER_BPS:.1f}bps "
+            f"fallback=(apex:{CFG.PO_EXIT_APEX_MARKET_FALLBACK}, "
+            f"maxhold:{CFG.PO_EXIT_MAXHOLD_MARKET_FALLBACK})"
         )
 
     # ══ [OppTP] Opposite-Signal Adaptive TP ══
