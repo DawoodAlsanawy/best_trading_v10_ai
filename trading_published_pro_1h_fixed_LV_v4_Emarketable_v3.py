@@ -17084,7 +17084,7 @@ def _lv_exit_precheck(exchange, sym, pos) -> str:
 def _lv_clip_sl(sig, sym='?') -> None:
     # backtest clips SL (and TP, keeping R:R) to max_sl_frac BEFORE sizing; live did it after.
     try:
-        frac = 0.015 * float(_lv_cfg('SL_WIDEN_MULT', 1.0))
+        frac = float(_lv_cfg('MAX_SL_FRAC', 0.015)) * float(_lv_cfg('SL_WIDEN_MULT', 1.0))
         px = float(sig.price)
         d = abs(px - float(sig.sl))
         if px > 0 and d > px * frac:
@@ -17127,7 +17127,7 @@ def _lv_upgrade_adopted(exchange, sym, pos, ad) -> None:
         sd = float(compute_geodesic_stop(entry, ad, fi, CFG))
         if not np.isfinite(sd) or sd <= 0:
             return
-        frac = 0.015 * float(_lv_cfg('SL_WIDEN_MULT', 1.0))
+        frac = float(_lv_cfg('MAX_SL_FRAC', 0.015)) * float(_lv_cfg('SL_WIDEN_MULT', 1.0))
         sd = min(sd, entry * frac)
         td = sd * float(_lv_cfg('TP_MULT', 1.5))
         if pos['action'] == 'BUY':
