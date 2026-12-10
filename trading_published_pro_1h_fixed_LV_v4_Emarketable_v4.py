@@ -1,4 +1,9 @@
-# ═══ [STRIDED-4H-V1-APPLIED] ═══
+# ═══ [DYNAMIC-SL-PARITY-PATCH-APPLIED] ═══
+# ═══ [SLICER-PARALLEL-DEFERRED-V3-APPLIED] ═══
+# ═══ [EXHAUSTION-ENTRY-V5-APPLIED] ═══
+# ═══ [PHASE3-SLICER-V1-APPLIED] ═══
+# ═══ [PHASE2-HARDENED-V1-APPLIED] ═══
+# ═══ [PHASE1-HARDENED-V1-APPLIED] ═══
 # ═══ [PARITY-PATCH-V1-APPLIED] ═══
 # ═══ [REV-SUBBAR-ENTRY-APPLIED] ═══
 # ═══ [DOTENV-APPLIED] ═══
@@ -319,7 +324,7 @@ class Config:
     MAX_CONCURRENT_ASSETS: int   = 3   # [ABL6] 5 -> 3
     CORRELATION_THRESHOLD: float = 0.70
 
-    MAX_HOLD_BARS: int = 7
+    MAX_HOLD_BARS: int = 15
 
     TOPO_DIV_THRESHOLD: float = 0.05
 
@@ -588,7 +593,7 @@ class Config:
     #   2.0 → recommended starting point
     #   2.5 → aggressive widening (fewer SL hits, larger drawdowns)
     SL_WIDEN_MULT: float = 1.5
-    MAX_SL_FRAC = 1.0
+    MAX_SL_FRAC: float = 0.015
 
     # ══ [ADAPTIVE FIX #3] Tick-based penetration ══
     # WIF has 0.254 ticks/bps → 1 bps < 1 tick → orders can't fill properly.
@@ -730,6 +735,9 @@ class Config:
     #     somehow fails to fill within the wait window
     PO_EXIT_APEX_URGENT: bool = True
     PO_EXIT_APEX_MARKET_FALLBACK: bool = True
+    PO_EXIT_MAXHOLD_URGENT: bool = True
+    PO_EXIT_MAXHOLD_MARKET_FALLBACK: bool = True
+    PO_EXIT_CROSS_BUFFER_BPS: float = 25.0
     # ══ [BACKTEST↔LIVE PARITY] ══
     # When True, backtest behaves like live:
     #   - Uses the same entry timeout as live (PO_MAX_WAIT_S seconds)
@@ -743,7 +751,7 @@ class Config:
     # often BELOW the SL distance. So SL moved above entry on tiny moves
     # and killed 52% of trades with a "profitable SL" that capped gains.
     # New design: trailing only activates after N × sl_dist_initial of MFE.
-    TRAIL_ACTIVATE_AT_R: float = 1.5    # activate at +1R of profit
+    TRAIL_ACTIVATE_AT_R: float = 2.0    # activate at +1R of profit
 
     # ══ [FIX 2 — REGIME FILTER] ══
     # Skip signals when EMA200 slope (over lookback) is too steep
@@ -1011,7 +1019,7 @@ class Config:
     # ══ [LIVE-PARITY-SPEED] Low-latency candle close & entry parity ══
     LIVE_PARALLEL_OHLCV: bool = True
     LIVE_OHLCV_WORKERS: int = 8
-    LIVE_KM_CACHE_HOURS: float = 1.0      # reuse KMeans model unless K changes
+    LIVE_KM_CACHE_HOURS: float = 12.0     # reuse KMeans model; refreshed off-close in background
     LIVE_WAKE_ON_CLOSE: bool = True        # wake right at candle close + 0.4s
     LIVE_MAX_ENTRY_GAP_SIGMA: float = 3.0  # sanity cap in sigma_bar (0=disabled)
     LIVE_ALLOW_CROSSED_LIMIT: bool = True  # on crossed target / -5022 -> Limit @ target
@@ -1026,6 +1034,21 @@ class Config:
     REVERSAL_CONFIRM_MODE:   str   = "close_back"
     REVERSAL_CONFIRM_KAPPA:  float = 0.20     # for sigma_bounce mode
     REVERSAL_FILL_AT:        str   = "target"  # [REV-FIX v1] realizable: confirm-bar close (was "target")
+    # ══ [EXHAUSTION ENTRY v5] Dissipative Stopping-Point Target ══
+    EXHAUSTION_ENTRY_ENABLED: bool = False
+    EXHAUSTION_KAPPA: float = 1.20
+    EXHAUSTION_MIN_SIGMA: float = 0.35
+    EXHAUSTION_MAX_SIGMA: float = 2.50
+    EXHAUSTION_CONFIRM_MODE: str = "close_back"
+    EXHAUSTION_MISS_TP_FRAC: float = 0.45
+    EXHAUSTION_MAX_HOURS: float = 8.0
+    EXHAUSTION_W_KE: float = 0.45
+    EXHAUSTION_W_ACCEL: float = 0.35
+    EXHAUSTION_W_GAUGE: float = 0.20
+    EXHAUSTION_C_FRIC: float = 3.0
+    EXHAUSTION_C_PE: float = 0.50
+    EXHAUSTION_USE_P_ACT: bool = True
+    EXHAUSTION_P_ACT_MIN: float = 0.35
 
     # ══ [ESCAPE] Physics-based switch from GTX to Market ══
     # The decision uses two quantities derived from stored signal-time
@@ -1079,7 +1102,7 @@ class Config:
     LIVE_GAP_HEAL_PER_CYCLE: int = 5
     LIVE_KEEPALIVE_S: float = 5.0             # watcher monitoring cadence during retrain
     REV_UNIV_BACKGROUND: bool = True          # universe refresh in a background thread
-    UNIVERSE_REFRESH_S: float = 100000000 # 604800.0  # 7 أيام
+    UNIVERSE_REFRESH_S: float = 86400.0   # Daily background universe refresh (24h)
     UNIVERSE_RETRY_S: float = 600.0
     # ══ [REV-FIX v3] Maker Ladder (Phase 1) - opt-in ══
     REV_LADDER_ENABLED: bool = False
@@ -1109,9 +1132,41 @@ class Config:
     LIVE_SINGLE_PASS_PER_BAR: bool = True   # Prevent cascading into B/C/D after A closes
     LIVE_SIGNAL_MAX_AGE_S: float = 0.0      # 0 = auto (PO_MAX_WAIT_S or 300s)
     PARITY_STRICT_BACKTEST: bool = True     # Fix entry-bar skip, BEEsc lookahead & filter leakage
-    # ══ [STRIDED-4H] 4-Phase Strided 4h Streams on 1h Data ══
-    STRIDED_4H_ENABLED: bool = True         # Active when --timeframe 4h
-    STRIDED_4H_COOLDOWN_HOURS: float = 4.0  # Cross-phase symbol re-entry cooldown (hours)
+    # ══ [PHASE-1 LIVE HARDENING] ══
+    LIVE_RECOVERY_FLOOR_ENABLED: bool = True    # Prevent small-account starvation on DD
+    LIVE_RECOVERY_MAX_RISK_FRAC: float = 0.08   # Hard SL risk ceiling (8%) when bumping to min_notional
+    LIVE_MAKER_CLAMP_MAX_BPS: float = 15.0      # Max bps clamp to best_bid/ask on GTX -5022 prevention
+    LIVE_POS_SYNC_NEAR_PARTIAL_S: float = 5.0   # Fast sync interval when price nears partial TP
+    LIVE_RULE_REFRESH_HOURS: float = 12.0       # Refresh rule-filter quantiles periodically
+    LIVE_BG_REFRESH_ENABLED: bool = True        # Mid-candle background KMeans/Rule/Corr refresh
+    # ══ [PHASE-2 LIVE HARDENING & AUDIT] ══
+    LIVE_FUNDING_GUARD_ENABLED: bool = True     # Block entries into extreme adverse funding
+    LIVE_FUNDING_MAX_ADVERSE_RATE: float = 0.0008  # 0.08% (8 bps) max adverse funding rate
+    LIVE_FUNDING_CACHE_S: float = 900.0         # 15m funding cache (0ms latency at signal)
+    AUDIT_ENABLED: bool = True                  # Zero-latency async JSON + Log audit
+    AUDIT_LOG_OPPORTUNITIES: bool = True        # Log every discovered opportunity once
+    AUDIT_LOG_ORDERS: bool = True               # Log every order status transition
+    AUDIT_JSON_FLUSH_S: float = 5.0             # Background JSON snapshot write interval
+    AUDIT_JSON_MAX_RECORDS: int = 2000          # Rolling cap inside audit_state_<mode>.json
+    # ══ [PHASE-3 LIVE ORDER SLICER & ANTI-LIQ EXIT ESCALATION] ══
+    SLICER_ENABLED: bool = True
+    SLICER_MAX_CHUNK_USD: float = 25000.0       # Dollar cap per slice (also capped by exchange maxQty & book)
+    SLICER_BOOK_DEPTH_FRAC: float = 0.40        # Max slice size = 40% of top-5 book liquidity
+    SLICER_MIN_BOOK_CHUNK_USD: float = 250.0    # Floor for book-based cap (exchange maxQty always enforced)
+    SLICER_PACING_MS: int = 80                  # Micro-burst interval between Marketable slices (ms)
+    SLICER_ENTRY_MAX_CHASE_BPS: float = 80.0    # Abort remaining entry slices if mid drifts > 80 bps
+    SLICER_LIMIT_STACK_TICKS: int = 1           # Tick step for stacked Limit slices (0=same price, 1=tight stack)
+    SLICER_LIMIT_BATCH_WORKERS: int = 5         # Parallel submission threads for stacked Limit slices
+    SLICER_EXIT_ESCALATION_LIQ_PCT: float = 0.50  # Force Panic Market Sweep if LiqProgress >= 50%
+    SLICER_ADAPTIVE_PACING: bool = True
+    SLICER_MIN_PACING_MS: int = 20
+    SLICER_ORDER_RATE_MAX_PER_10S: int = 80
+    LIVE_MAKER_CLAMP_SIGMA_MULT: float = 0.25
+    LIVE_MAKER_CLAMP_MAX_CAP_BPS: float = 60.0
+    LIVE_DEFERRED_ENABLED: bool = True
+    LIVE_DEFERRED_MAX_AGE_S: float = 0.0
+    LIVE_DEFERRED_MISS_TP_FRAC: float = 0.45
+    LIVE_DEFERRED_CHECK_1M_EXTREMES: bool = True
 
 CFG = Config()
 
@@ -3249,11 +3304,13 @@ def _exit_is_taker(exit_rsn: str) -> bool:
     r = str(exit_rsn or "")
     _apex_urgent = bool(getattr(CFG, 'PO_EXIT_APEX_URGENT', True))
     _apex_match = _apex_urgent and (("Apex" in r) or ("Topo-Div" in r))
+    _maxhold_urgent = bool(getattr(CFG, 'PO_EXIT_MAXHOLD_URGENT', True))
+    _maxhold_match = _maxhold_urgent and ("MaxHold" in r)
     # [BEEsc-FIX] "BEEsc-breakeven" تخرج عند entry → تعبر السبريد
     # → taker (بالضبط مثل Hard TP)
     if (("Emergency" in r) or ("Hard TP" in r)
             or ("BEEsc-breakeven" in r)
-            or ("LiqProximity" in r) or _apex_match):
+            or ("LiqProximity" in r) or _apex_match or _maxhold_match):
         return True
     return False
 
@@ -3358,7 +3415,6 @@ class Signal:
     # ══ [MFAL] Signal-time feature vector for Quality factor ══
     mfal_x: Optional[np.ndarray] = None
     mfal_p_act: float = 0.0
-    phase: int = 0
 
 @dataclass
 class Trade:
@@ -3389,8 +3445,6 @@ class OpenPosition:
     partial_pnl: float = 0.0         # [FIX 4] accumulated partial profit
     _signal_sl_above_beesc: bool = False   # [Signal-SL] BEEsc disabled flag
     entry_is_taker: bool = False     # [PARITY-PATCH v1]
-    phase: int = 0                   # [STRIDED-4H]
-    sub_cursor: int = 0              # [STRIDED-4H] sub-bar cursor inside current_ci+1
 
 
 # ════════════════════════════════════════════════════════════════
@@ -3956,6 +4010,22 @@ def compute_geodesic_stop(entry_price, ad, fi, cfg):
     return float(sl_sigma * sigma_price)
 
 
+def _dynamic_fallback_sl_frac(sigma_bar=None) -> float:
+    """Timeframe- and volatility-aware fallback SL fraction."""
+    if sigma_bar is not None:
+        try:
+            _sb = float(sigma_bar)
+            if np.isfinite(_sb) and _sb > 1e-6:
+                _kappa = float(getattr(CFG, 'SL_REF_KAPPA', 1.5))
+                _min_s = float(getattr(CFG, 'SL_MIN_SIGMA', 1.0))
+                _max_s = float(getattr(CFG, 'SL_MAX_SIGMA', 5.0))
+                return float(np.clip(_kappa * _sb, _min_s * _sb, _max_s * _sb))
+        except Exception:
+            pass
+    _tf_scale = max(float(getattr(CFG, 'TF_SCALE', 1.0)), 1e-6)
+    return float(0.015 / np.sqrt(_tf_scale))
+
+
 # ════════════════════════════════════════════════════════════════
 # § 12.85  UNIFIED ENTRY — Geometry Rebuild at Market Price
 # ════════════════════════════════════════════════════════════════
@@ -4401,7 +4471,15 @@ def compute_adaptive_leverage(symbol, sig, open_pos_live, capital,
 
     try:
         _mmr = _get_mmr_for_symbol(exchange, symbol) if exchange else 0.02
-        _sl_frac_max = float(getattr(CFG, 'MAX_SL_FRAC', 0.015)) * float(getattr(cfg, "SL_WIDEN_MULT", 1.0))
+        _sig_px = float(getattr(sig, 'price', 0.0) or 0.0) if sig is not None else 0.0
+        _sig_sl = float(getattr(sig, 'sl', 0.0) or 0.0) if sig is not None else 0.0
+        if _sig_px > 0 and _sig_sl > 0:
+            _sl_frac_max = abs(_sig_px - _sig_sl) / _sig_px
+        else:
+            _dyn_sf = float(getattr(sig, 'dyn_sl_factor', 0.0) or 0.0) if sig is not None else 0.0
+            _sl_frac_max = _dyn_sf if _dyn_sf > 0 else _dynamic_fallback_sl_frac()
+        _sl_cap = float(getattr(CFG, 'MAX_SL_FRAC', 0.015)) * float(getattr(cfg, "SL_WIDEN_MULT", 1.0))
+        _sl_frac_max = min(float(_sl_frac_max), _sl_cap)
         L_liq = int(compute_max_leverage_by_liq(
             sl_frac_max=_sl_frac_max,
             mmr=_mmr,
@@ -5928,6 +6006,75 @@ def _rescue_check(pos, ad, current_ci, current_fi, bars_held,
 
 
 
+def _compute_exhaustion_target(p: float, action: str, ad, fi: int, cfg) -> Tuple[float, float]:
+    """
+    Causal Dissipative Work-Energy Turning-Point Solver:
+      Calculates P_exhaust where counter-momentum energy (KE, counter-accel,
+      gauge current) is dissipated by entropic friction (Gamma) & potential (PE).
+    Returns (target_price, delta_exhaust_abs).
+    """
+    try:
+        sigma_frac = float(ad.E_therm[fi]) if 0 <= fi < len(ad.E_therm) else 0.01
+        if not np.isfinite(sigma_frac) or sigma_frac <= 1e-6:
+            sigma_frac = 0.01
+        sigma_price = sigma_frac * float(p)
+        lo = max(0, int(fi) - 200)
+
+        ke_now = float(ad.KE[fi]) if 0 <= fi < len(ad.KE) else 0.0
+        ke_win = ad.KE[lo: fi + 1]
+        ke_pos = ke_win[ke_win > 0]
+        ke_med = float(np.median(ke_pos)) if len(ke_pos) > 0 else max(ke_now, 1e-12)
+        ke_norm = float(np.clip(ke_now / max(ke_med, 1e-12), 0.0, 4.0))
+
+        sign = 1.0 if action == "BUY" else -1.0
+        ga_now = float(ad.geodesic_accel[fi]) if 0 <= fi < len(ad.geodesic_accel) else 0.0
+        a_counter = max(0.0, -sign * ga_now)
+        ga_win = np.abs(ad.geodesic_accel[lo: fi + 1])
+        ga_pos = ga_win[ga_win > 0]
+        ga_med = float(np.median(ga_pos)) if len(ga_pos) > 0 else max(a_counter, 1e-12)
+        a_norm = float(np.clip(a_counter / max(ga_med, 1e-12), 0.0, 4.0))
+
+        gf_now = float(ad.gauge_force[fi]) if 0 <= fi < len(ad.gauge_force) else 0.0
+        gf_win = ad.gauge_force[lo: fi + 1]
+        gf_pos = gf_win[gf_win > 0]
+        gf_med = float(np.median(gf_pos)) if len(gf_pos) > 0 else max(gf_now, 1e-12)
+        gf_norm = float(np.clip(gf_now / max(gf_med, 1e-12), 0.0, 4.0))
+
+        pe_now = float(ad.PE[fi]) if 0 <= fi < len(ad.PE) else 0.0
+        pe_win = ad.PE[lo: fi + 1]
+        pe_pos = pe_win[pe_win > 0]
+        pe_med = float(np.median(pe_pos)) if len(pe_pos) > 0 else max(pe_now, 1e-12)
+        pe_norm = float(np.clip(pe_now / max(pe_med, 1e-12), 0.0, 4.0))
+
+        fric_now = float(ad.friction[fi]) if 0 <= fi < len(ad.friction) else 0.15
+        if not np.isfinite(fric_now) or fric_now < 0.0:
+            fric_now = 0.15
+
+        e_push = (
+            float(getattr(cfg, 'EXHAUSTION_W_KE', 0.45)) * ke_norm
+            + float(getattr(cfg, 'EXHAUSTION_W_ACCEL', 0.35)) * a_norm
+            + float(getattr(cfg, 'EXHAUSTION_W_GAUGE', 0.20)) * gf_norm
+        )
+        r_brake = (
+            1.0
+            + float(getattr(cfg, 'EXHAUSTION_C_FRIC', 3.0)) * fric_now
+            + float(getattr(cfg, 'EXHAUSTION_C_PE', 0.50)) * pe_norm
+        )
+        raw_sig = float(getattr(cfg, 'EXHAUSTION_KAPPA', 1.20)) * (e_push / max(r_brake, 1e-6))
+        exh_sig = float(np.clip(
+            raw_sig,
+            float(getattr(cfg, 'EXHAUSTION_MIN_SIGMA', 0.35)),
+            float(getattr(cfg, 'EXHAUSTION_MAX_SIGMA', 2.50)),
+        ))
+        delta_p = exh_sig * sigma_price
+        tgt = (float(p) - delta_p) if action == "BUY" else (float(p) + delta_p)
+        if tgt <= 0.0 or not np.isfinite(tgt):
+            return float(p), 0.0
+        return float(tgt), float(delta_p)
+    except Exception:
+        return float(p), 0.0
+
+
 def build_signals(assets, mode="backtest"):
     """
     محرك استشعار الإشارات الكمي:
@@ -6023,10 +6170,10 @@ def build_signals(assets, mode="backtest"):
             # نعامل القوة الجيوديسية كطاقة تنشيط والحرارة كطاقة حركية للنظام
             force_mag = abs(geo_accel) + 1e-9
             P_activation = np.exp(-fric_val / (force_mag * T_info))
-            
-            # لا ندخل إلا إذا كان احتمال التفاعل والتغلب على الاحتكاك الحراري أكبر من 35%
-#            if P_activation < 0.35:
-#                continue
+            if (getattr(CFG, 'EXHAUSTION_ENTRY_ENABLED', False)
+                    and getattr(CFG, 'EXHAUSTION_USE_P_ACT', True)
+                    and P_activation < float(getattr(CFG, 'EXHAUSTION_P_ACT_MIN', 0.35))):
+                continue
 
             # ══ [ABLATION-1] Direction from mean-reversion in σ units ══
             _z_win = ad.closes[max(0, ci - CFG.N): ci]
@@ -6159,12 +6306,13 @@ def build_signals(assets, mode="backtest"):
             _friction_dip = _fd_kappa * _sigma_price_bs
             _atr_dip = _compute_entry_dip(ad, fi, ci, action, p)
             # Floor: never use a dip smaller than 0.5×ATR
-            _entry_dip = max(_friction_dip, 0.5 * _atr_dip)
-            if _entry_dip <= 0.0:
-                _entry_dip = p * 0.001
-
-            tunnel_entry_p = (p - _entry_dip) if action == "BUY" \
-                             else (p + _entry_dip)
+            if getattr(CFG, 'EXHAUSTION_ENTRY_ENABLED', False):
+                tunnel_entry_p, _entry_dip = _compute_exhaustion_target(p, action, ad, fi, CFG)
+            else:
+                _entry_dip = max(_friction_dip, 0.5 * _atr_dip)
+                if _entry_dip <= 0.0:
+                    _entry_dip = p * 0.001
+                tunnel_entry_p = (p - _entry_dip) if action == "BUY" else (p + _entry_dip)
             
             # حساب الوقف والهدف بناءً على سعر النفق (Limit Entry)
             sl_dist = compute_geodesic_stop(tunnel_entry_p, ad, fi, CFG)
@@ -6961,6 +7109,104 @@ def _check_reversal_fill_subbars(ad, sig, target0, cfg,
 # <</REV-FIX v4 wrapper>>
 
 
+def _check_exhaustion_fill_subbars(ad, sig, target0, cfg,
+                                   first_main_ci, deadline_main_ci):
+    """
+    Backtest scanner for Dissipative Exhaustion Entry:
+      1) Missed-Train Guard before touch.
+      2) Touch at P_exhaust (reject if SL pierced on touch).
+      3) Deceleration/Bounce confirmation -> fill at confirm sub-bar close.
+      4) Pre-entry SL breach guard during bounce wait.
+    """
+    if ad.sub_highs is None or ad.sub_closes is None or ad.sub_per_main < 2:
+        return None
+    action = sig.action
+    sub_pm = int(ad.sub_per_main)
+    start_main = int(sig.close_idx) + 1
+    end_main = min(int(deadline_main_ci), ad.sub_highs.shape[0])
+    if end_main <= start_main:
+        return None
+
+    sh = ad.sub_highs[start_main:end_main].reshape(-1)
+    sl = ad.sub_lows[start_main:end_main].reshape(-1)
+    sc = ad.sub_closes[start_main:end_main].reshape(-1)
+    n_flat = sh.size
+    if n_flat == 0:
+        return None
+
+    ref_p = float(getattr(sig, 'entry_ref_price', 0.0) or target0)
+    tp_dist = abs(float(sig.tp1) - float(target0))
+    miss_thr = float(getattr(cfg, 'EXHAUSTION_MISS_TP_FRAC', 0.45)) * tp_dist
+    sig_sl = float(sig.sl)
+
+    touch_k = -1
+    for k in range(n_flat):
+        if not (np.isfinite(sl[k]) and np.isfinite(sh[k])):
+            continue
+        if action == "BUY":
+            if tp_dist > 0 and sh[k] >= ref_p + miss_thr:
+                return None
+            if sl[k] <= target0:
+                if sl[k] <= sig_sl:
+                    return None
+                touch_k = k
+                break
+        else:
+            if tp_dist > 0 and sl[k] <= ref_p - miss_thr:
+                return None
+            if sh[k] >= target0:
+                if sh[k] >= sig_sl:
+                    return None
+                touch_k = k
+                break
+    if touch_k < 0:
+        return None
+
+    bounce_win = max(1, int(getattr(cfg, 'REVERSAL_BOUNCE_SUBBARS', 4)))
+    b0 = touch_k + 1
+    b1 = min(b0 + bounce_win, n_flat)
+    if b1 <= b0:
+        return None
+
+    mode = str(getattr(cfg, 'EXHAUSTION_CONFIRM_MODE', 'close_back'))
+    confirm_k = -1
+    sigma_bar = 0.01
+    fi = int(sig.feat_idx)
+    if 0 <= fi < len(ad.E_therm) and np.isfinite(ad.E_therm[fi]) and ad.E_therm[fi] > 1e-9:
+        sigma_bar = float(ad.E_therm[fi])
+    thr = float(getattr(cfg, 'REVERSAL_CONFIRM_KAPPA', 0.20)) * sigma_bar * float(target0)
+
+    for k in range(b0, b1):
+        if action == "BUY" and np.isfinite(sl[k]) and sl[k] <= sig_sl:
+            return None
+        if action == "SELL" and np.isfinite(sh[k]) and sh[k] >= sig_sl:
+            return None
+        c = sc[k]
+        if not np.isfinite(c):
+            continue
+        if mode == "close_back":
+            if (action == "BUY" and c > target0) or (action == "SELL" and c < target0):
+                confirm_k = k
+                break
+        elif mode == "sigma_bounce":
+            if (action == "BUY" and (c - target0) > thr) or (action == "SELL" and (target0 - c) > thr):
+                confirm_k = k
+                break
+        elif mode == "bar_color":
+            cp = sc[k - 1] if k > 0 and np.isfinite(sc[k - 1]) else c
+            if (action == "BUY" and c > cp) or (action == "SELL" and c < cp):
+                confirm_k = k
+                break
+    if confirm_k < 0:
+        return None
+
+    confirm_main = start_main + (confirm_k // sub_pm)
+    _entry_sub = confirm_k % sub_pm
+    fill_px = float(sc[confirm_k]) if np.isfinite(sc[confirm_k]) else float(target0)
+    _REV_ENTRY_SUB[(str(sig.symbol), int(sig.close_idx))] = int(_entry_sub)
+    return (int(confirm_main), float(fill_px))
+
+
 def precompute_entry_fills(assets, signals, max_wait_bars, pen_bps,
                            time_decay_enabled=False,
                            time_decay_bars=(5, 10, 15),
@@ -7129,6 +7375,20 @@ def precompute_entry_fills(assets, signals, max_wait_bars, pen_bps,
             target0 = _backtest_entry_target(sig, ad)
             ref_px = float(getattr(sig, 'entry_ref_price', 0.0) or 0.0)
             base_dip = float(getattr(sig, 'entry_base_dip', 0.0) or 0.0)
+
+            # ═══ [EXHAUSTION-ENTRY] Dissipative Stopping-Point + Bounce ═══
+            if getattr(CFG, 'EXHAUSTION_ENTRY_ENABLED', False):
+                _max_h_ex = float(getattr(CFG, 'EXHAUSTION_MAX_HOURS', 8.0))
+                _max_mb_ex = max(1, int(np.ceil(_max_h_ex / max(float(CFG.TF_HOURS), 1e-6))))
+                _dl_ex = min(sig.close_idx + _max_mb_ex + 1, n_bars)
+                _exh_res = _check_exhaustion_fill_subbars(
+                    ad, sig, target0, CFG, sig.close_idx + 1, _dl_ex,
+                )
+                if _exh_res is None:
+                    result[sig_i] = None
+                    continue
+                result[sig_i] = ('EXH', int(_exh_res[0]), float(_exh_res[1]))
+                continue
 
             # ═══ [REVERSAL-CONFIRM] Touch-and-Bounce on SUB-BARS ═══
             if getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False):
@@ -8293,386 +8553,7 @@ def cap_notional(qty: float, price: float) -> float:
         return cap / price
     return qty
 
-def _ts_to_ns(ts) -> int:
-    """Version-safe conversion of pandas Timestamp to UTC epoch nanoseconds."""
-    _t = pd.Timestamp(ts)
-    if _t.tz is None:
-        _t = _t.tz_localize('UTC')
-    else:
-        _t = _t.tz_convert('UTC')
-    return int(_t.as_unit('ns').value)
-
-
-def _resample_1h_to_strided_4h(df_1h: pd.DataFrame, phase: int,
-                                 is_live: bool = False,
-                                 now_ts: Optional[float] = None) -> Optional[pd.DataFrame]:
-    """
-    Aggregates 1h OHLCV into true 4h candles for phase in {0, 1, 2, 3}.
-      phase 0: 00, 04, 08, 12, 16, 20 UTC
-      phase 1: 01, 05, 09, 13, 17, 21 UTC
-      phase 2: 02, 06, 10, 14, 18, 22 UTC
-      phase 3: 03, 07, 11, 15, 19, 23 UTC
-    """
-    if df_1h is None or len(df_1h) < 40:
-        return None
-    d = df_1h
-    if d.index.tz is None:
-        d = d.copy()
-        d.index = d.index.tz_localize('UTC')
-    p = int(phase) % 4
-    r = d.resample('4h', origin='epoch', offset=f'{p}h',
-                   label='left', closed='left')
-    agg = r.agg({
-        'Open': 'first',
-        'High': 'max',
-        'Low': 'min',
-        'Close': 'last',
-        'Volume': 'sum',
-    })
-    cnt = d['Close'].resample('4h', origin='epoch', offset=f'{p}h',
-                              label='left', closed='left').count()
-    agg = agg.dropna(subset=['Open', 'High', 'Low', 'Close'])
-    if len(agg) == 0:
-        return None
-    cnt = cnt.reindex(agg.index).fillna(0)
-
-    if not is_live:
-        agg = agg[cnt == 4]
-        return agg if len(agg) > 0 else None
-
-    # Live: keep all complete historical 4h bars (cnt == 4) plus the forming bar
-    _now = float(now_ts if now_ts is not None else time.time())
-    _last_open = float(pd.Timestamp(agg.index[-1]).timestamp())
-    _last_is_closed = (_last_open + 14400.0 <= _now + 1.0) and (int(cnt.iloc[-1]) == 4)
-    if _last_is_closed:
-        # Ensure iloc[-2] is the just-closed bar and iloc[-1] is a forming placeholder
-        _valid_mask = (cnt == 4)
-        agg = agg[_valid_mask]
-        if len(agg) == 0:
-            return None
-        _next_ts = pd.Timestamp(agg.index[-1]) + pd.Timedelta(hours=4)
-        _last_c = float(agg['Close'].iloc[-1])
-        _ph = pd.DataFrame(
-            {'Open': [_last_c], 'High': [_last_c], 'Low': [_last_c],
-             'Close': [_last_c], 'Volume': [0.0]},
-            index=pd.DatetimeIndex([_next_ts], tz='UTC'),
-        )
-        agg = pd.concat([agg, _ph])
-    else:
-        _keep_mask = (cnt == 4)
-        _keep_mask.iloc[-1] = True
-        agg = agg[_keep_mask]
-    return agg if len(agg) >= 2 else None
-
-
-def _strided_active_phase(cached_1h: Dict[str, pd.DataFrame],
-                          now_ts: Optional[float] = None) -> int:
-    """Returns which 4h phase (0..3) closed most recently."""
-    _now = float(now_ts if now_ts is not None else time.time())
-    cur_h_open = (int(_now) // 3600) * 3600
-    last_closed_h = None
-    for df in (cached_1h or {}).values():
-        if df is not None and len(df) >= 2:
-            try:
-                _t = int(pd.Timestamp(df.index[-2]).timestamp())
-                if _t < cur_h_open:
-                    if last_closed_h is None or _t > last_closed_h:
-                        last_closed_h = _t
-            except Exception:
-                pass
-    if last_closed_h is None:
-        last_closed_h = cur_h_open - 3600
-    hour_utc = int(datetime.fromtimestamp(last_closed_h, timezone.utc).hour)
-    return (hour_utc + 1) % 4
-
-
-_STRIDED_TS_NS_CACHE: Dict[int, np.ndarray] = {}
-
-
-def _get_ad_ts_ns(ad) -> np.ndarray:
-    _aid = id(ad)
-    arr = _STRIDED_TS_NS_CACHE.get(_aid)
-    if arr is None or len(arr) != len(ad.timestamps):
-        _idx = pd.DatetimeIndex(ad.timestamps)
-        if _idx.tz is None:
-            _idx = _idx.tz_localize('UTC')
-        else:
-            _idx = _idx.tz_convert('UTC')
-        arr = _idx.as_unit('ns').asi8
-        if len(_STRIDED_TS_NS_CACHE) > 2000:
-            _STRIDED_TS_NS_CACHE.clear()
-        _STRIDED_TS_NS_CACHE[_aid] = arr
-    return arr
-
-
-def _advance_until_ts(pos, ad, up_to_ns: int, partial_cb=None,
-                      opp_by_sym_ci=None):
-    """
-    Chronological sub-bar-exact advancement up to UTC nanosecond `up_to_ns`.
-    Returns (exit_px, exit_rsn, exit_ci, exit_ns). Zero look-ahead across phases.
-    """
-    sig = pos.signal
-    trail_sl = pos.trail_sl
-    start = pos.current_ci + 1
-    end = len(ad.closes) - 1
-    if start > end:
-        return 0., "", -1, 0
-
-    pen_frac = CFG.FILL_PENETRATION_BPS * 1e-4 if CFG.FILL_APPLY_TO_EXITS else 0.0
-    _use_sub = (ad.sub_highs is not None
-                and ad.sub_lows is not None
-                and ad.sub_per_main >= 2)
-    tf_ns = int(CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 14400) * 1_000_000_000
-    sub_pm = int(ad.sub_per_main) if _use_sub else 1
-    sub_ns = max(1, tf_ns // max(sub_pm, 1))
-
-    def _check_sl_tp(high, low):
-        if sig.action == "BUY":
-            sl_trig = trail_sl * (1.0 - pen_frac)
-            tp_trig = sig.tp1 * (1.0 + pen_frac)
-            sl_hit = low <= sl_trig
-            tp_hit = high >= tp_trig
-        else:
-            sl_trig = trail_sl * (1.0 + pen_frac)
-            tp_trig = sig.tp1 * (1.0 - pen_frac)
-            sl_hit = high >= sl_trig
-            tp_hit = low <= tp_trig
-        if sl_hit and tp_hit:
-            return "SL", trail_sl
-        if sl_hit:
-            return "SL", trail_sl
-        if tp_hit:
-            return "TP", sig.tp1
-        return None, 0.0
-
-    _ad_ts_ns = _get_ad_ts_ns(ad)
-    for cidx in range(start, end + 1):
-        bar_open_ns = int(_ad_ts_ns[cidx])
-        if bar_open_ns >= up_to_ns:
-            break
-
-        p = ad.closes[cidx]
-        fi = cidx - ad.feat_start
-
-        if _use_sub:
-            j_start = int(getattr(pos, 'sub_cursor', 0)) if cidx == start else 0
-            if cidx == pos.entry_ci and j_start <= int(pos.entry_sub_idx):
-                j_start = int(pos.entry_sub_idx) + 1
-
-            bar_finished = True
-            for j in range(j_start, sub_pm):
-                sub_end_ns = bar_open_ns + (j + 1) * sub_ns
-                if sub_end_ns > up_to_ns:
-                    pos.trail_sl = trail_sl
-                    pos.current_ci = cidx - 1
-                    pos.sub_cursor = j
-                    bar_finished = False
-                    break
-
-                s_high = ad.sub_highs[cidx, j]
-                s_low = ad.sub_lows[cidx, j]
-                if not np.isfinite(s_high) or not np.isfinite(s_low):
-                    continue
-
-                if sig.action == "BUY":
-                    mfe_cand = (s_high - pos.entry_px) / pos.entry_px
-                else:
-                    mfe_cand = (pos.entry_px - s_low) / pos.entry_px
-                if mfe_cand > pos.mfe_frac:
-                    pos.mfe_frac = mfe_cand
-
-                if not getattr(CFG, 'TRAIL_ENABLED', True) and getattr(CFG, 'BREAKEVEN_ENABLED', True):
-                    _sl_f = (pos.sl_dist_initial / pos.entry_px
-                             if pos.entry_px > 0 and pos.sl_dist_initial > 0 else 0.01)
-                    if pos.mfe_frac >= _sl_f * float(getattr(CFG, 'BREAKEVEN_AT_R', 1.0)):
-                        if sig.action == "BUY" and pos.entry_px > trail_sl:
-                            trail_sl = pos.entry_px
-                        elif sig.action == "SELL" and pos.entry_px < trail_sl:
-                            trail_sl = pos.entry_px
-
-                _td = pos.trail_dist_frac if pos.trail_dist_frac > 0 else CFG.TRAIL_DISTANCE
-                _sl_f = (pos.sl_dist_initial / pos.entry_px
-                         if pos.entry_px > 0 and pos.sl_dist_initial > 0 else 0.01)
-                _ta_eff = _sl_f * float(getattr(CFG, 'TRAIL_ACTIVATE_AT_R', 1.0))
-                if CFG.TRAIL_ENABLED and pos.mfe_frac >= _ta_eff:
-                    if sig.action == "BUY":
-                        peak = pos.peak_price if pos.peak_price > 0 else pos.entry_px
-                        if s_high > peak:
-                            peak = s_high; pos.peak_price = peak
-                        new_sl = peak * (1.0 - _td)
-                        if new_sl > trail_sl * (1.0 + CFG.TRAIL_MIN_STEP):
-                            trail_sl = new_sl
-                    else:
-                        peak = pos.peak_price if pos.peak_price > 0 else pos.entry_px
-                        if s_low < peak or peak == 0:
-                            peak = s_low; pos.peak_price = peak
-                        new_sl = peak * (1.0 + _td)
-                        if new_sl < trail_sl * (1.0 - CFG.TRAIL_MIN_STEP):
-                            trail_sl = new_sl
-
-                if (getattr(CFG, 'PARTIAL_TP_ENABLED', False)
-                        and not getattr(pos, 'partial_taken', False)
-                        and partial_cb is not None and pos.sl_dist_initial > 0):
-                    _ptr = float(getattr(CFG, 'PARTIAL_TP_R', 1.0))
-                    if sig.action == "BUY":
-                        _trig = pos.entry_px + pos.sl_dist_initial * _ptr
-                        if s_high >= _trig:
-                            pos.partial_taken = True
-                            partial_cb(pos, _trig, cidx)
-                    else:
-                        _trig = pos.entry_px - pos.sl_dist_initial * _ptr
-                        if s_low <= _trig:
-                            pos.partial_taken = True
-                            partial_cb(pos, _trig, cidx)
-
-                res, px = _check_sl_tp(s_high, s_low)
-                if res == "SL":
-                    pos.trail_sl = trail_sl; pos.current_ci = cidx; pos.sub_cursor = j + 1
-                    return px, "Emergency SL", cidx, sub_end_ns
-                if res == "TP":
-                    pos.trail_sl = trail_sl; pos.current_ci = cidx; pos.sub_cursor = j + 1
-                    _tp_lbl = "BEEsc-breakeven" if getattr(pos, '_be_esc_done', False) else "Hard TP"
-                    return px, _tp_lbl, cidx, sub_end_ns
-
-            if not bar_finished:
-                return 0., "", -1, 0
-            pos.sub_cursor = 0
-
-        bar_close_ns = bar_open_ns + tf_ns
-        if bar_close_ns > up_to_ns:
-            pos.trail_sl = trail_sl
-            pos.current_ci = cidx - 1
-            pos.sub_cursor = sub_pm
-            return 0., "", -1, 0
-
-        # Close-only checks ONLY on strictly post-entry bars
-        if cidx <= pos.entry_ci:
-            pos.current_ci = cidx
-            continue
-
-        if (getattr(CFG, 'BREAKEVEN_ESCAPE_ENABLED', False)
-                and not getattr(pos, '_be_esc_done', False)
-                and not getattr(pos, '_signal_sl_above_beesc', False)
-                and pos.sl_dist_initial > 0):
-            _sig_opp_here = None
-            if getattr(CFG, 'BREAKEVEN_ESCAPE_SIGNAL_ENABLED', True) and opp_by_sym_ci is not None:
-                try:
-                    for _c_opp in opp_by_sym_ci.get((sig.symbol, cidx), []):
-                        if _c_opp.action != sig.action:
-                            _sig_opp_here = _c_opp
-                            break
-                except Exception:
-                    pass
-            _be_trig, _be_rsn = _should_breakeven_escape(
-                ad, cidx, float(p), sig.action,
-                pos.entry_px, pos.sl_dist_initial,
-                sig_opp=_sig_opp_here, pos=pos,
-            )
-            if _be_trig:
-                _tp_new_be = _apply_breakeven_escape(
-                    sig.action, pos.entry_px, pos.sl_dist_initial,
-                    float(sig.tp1), bool(getattr(pos, 'partial_taken', False))
-                )
-                if _tp_new_be is not None:
-                    _tp_old_be = float(sig.tp1)
-                    sig.tp1 = _tp_new_be
-                    pos._be_esc_done = True
-                    pos._be_orig_tp1 = _tp_old_be
-                    if sig.action == "BUY":
-                        pos._be_low = float(p)
-                    else:
-                        pos._be_high = float(p)
-
-        if (getattr(pos, '_be_esc_done', False)
-                and not getattr(pos, '_be_cancelled', False)
-                and float(getattr(CFG, 'BREAKEVEN_ESCAPE_CANCEL_KAPPA', 0.0)) > 0
-                and hasattr(pos, '_be_orig_tp1')):
-            try:
-                _be_use_close = bool(getattr(CFG, 'BREAKEVEN_ESCAPE_CANCEL_CLOSE_ONLY', False))
-                _be_sr_check = bool(getattr(CFG, 'BREAKEVEN_ESCAPE_CANCEL_SR_CHECK', False))
-                _use_high_for_bounce = bool(getattr(CFG, 'BREAKEVEN_ESCAPE_CANCEL_USE_HIGH', True))
-                _be_sr_ok = True
-                if _be_sr_check:
-                    _be_lb = int(getattr(CFG, 'BREAKEVEN_ESCAPE_CANCEL_SR_LOOKBACK', 60))
-                    _be_swing = _find_recent_swing(ad, max(0, cidx - _be_lb), cidx, sig.action)
-                    if _be_swing is not None:
-                        _be_cn = float(ad.closes[cidx])
-                        if (sig.action == 'BUY' and _be_cn < _be_swing) or (sig.action == 'SELL' and _be_cn > _be_swing):
-                            _be_sr_ok = False
-                if _be_sr_ok:
-                    _sigma_c = float(ad.E_therm[fi]) if 0 <= fi < len(ad.E_therm) else 0.01
-                    if not np.isfinite(_sigma_c) or _sigma_c <= 1e-9:
-                        _sigma_c = 0.01
-                    _thr_c = float(CFG.BREAKEVEN_ESCAPE_CANCEL_KAPPA) * _sigma_c * pos.entry_px
-                    if sig.action == "BUY":
-                        _low_c = min(float(getattr(pos, '_be_low', pos.entry_px)),
-                                     float(ad.closes[cidx]) if _be_use_close else float(ad.lows[cidx]))
-                        pos._be_low = _low_c
-                        _b_src = float(ad.closes[cidx]) if _be_use_close else (float(ad.highs[cidx]) if _use_high_for_bounce else float(p))
-                        if (_b_src - _low_c) >= _thr_c:
-                            sig.tp1 = float(pos._be_orig_tp1)
-                            pos._be_cancelled = True
-                    else:
-                        _high_c = max(float(getattr(pos, '_be_high', pos.entry_px)),
-                                      float(ad.closes[cidx]) if _be_use_close else float(ad.highs[cidx]))
-                        pos._be_high = _high_c
-                        _b_src = float(ad.closes[cidx]) if _be_use_close else (float(ad.lows[cidx]) if _use_high_for_bounce else float(p))
-                        if (_high_c - _b_src) >= _thr_c:
-                            sig.tp1 = float(pos._be_orig_tp1)
-                            pos._be_cancelled = True
-            except Exception:
-                pass
-
-        is_apex, apex_rsn = (False, "")
-        if getattr(CFG, 'APEX_ENABLED', True):
-            is_apex, apex_rsn = check_thermodynamic_apex(sig.action, pos.entry_px, p, ad, fi)
-        if is_apex:
-            pos.trail_sl = trail_sl; pos.current_ci = cidx
-            return p, apex_rsn, cidx, bar_close_ns
-
-        if getattr(CFG, 'RESCUE_EXIT_ENABLED', False):
-            try:
-                _re_ex, _re_rsn, _ = _rescue_check(
-                    {'entry': float(pos.entry_px), 'sl': float(trail_sl),
-                     'action': str(sig.action), 'tp1': float(sig.tp1)},
-                    ad, cidx, fi, cidx - pos.entry_ci, bool(getattr(pos, '_be_esc_done', False)), CFG
-                )
-                if _re_ex:
-                    pos.trail_sl = trail_sl; pos.current_ci = cidx
-                    return p, _re_rsn, cidx, bar_close_ns
-            except Exception:
-                pass
-
-        if 0 < fi < len(ad.V) and cidx > 0:
-            V_curr = ad.V[fi]
-            V_prev = ad.V[fi - 1]
-            div_t = (V_curr - V_prev) / (V_prev + 1e-12)
-            dH_curr = ad.dH[fi] if fi < len(ad.dH) else 0.
-            if div_t > CFG.TOPO_DIV_THRESHOLD and dH_curr > 0:
-                pos.trail_sl = trail_sl; pos.current_ci = cidx
-                return p, f"Topo-Div({div_t:.3f})", cidx, bar_close_ns
-
-        if cidx - pos.entry_ci > effective_bars(CFG.MAX_HOLD_BARS):
-            pos.trail_sl = trail_sl; pos.current_ci = cidx
-            return p, "MaxHold", cidx, bar_close_ns
-
-        if getattr(CFG, 'TIME_KILL_ENABLED', False):
-            _tk_bars = effective_bars(int(getattr(CFG, 'TIME_KILL_BARS', 10)))
-            if (cidx - pos.entry_ci) >= _tk_bars and pos.sl_dist_initial > 0:
-                _pnl_f = ((p - pos.entry_px) / pos.entry_px) if sig.action == "BUY" else ((pos.entry_px - p) / pos.entry_px)
-                _sl_f0 = pos.sl_dist_initial / pos.entry_px
-                _r_now = _pnl_f / _sl_f0 if _sl_f0 > 0 else 0.0
-                if _r_now < float(getattr(CFG, 'TIME_KILL_MIN_R', 0.5)):
-                    pos.trail_sl = trail_sl; pos.current_ci = cidx
-                    return p, f"TimeKill({_r_now:.2f}R)", cidx, bar_close_ns
-
-        pos.current_ci = cidx
-
-    pos.trail_sl = trail_sl
-    return 0., "", -1, 0
-
-
-def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_phase=None):
+def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
     """
     محاكاة المحفظة متعددة المراكز (Backtest Engine):
     - تطبق قانون القوة (Power-Law Scaling) لتعديل المخاطرة ديناميكياً.
@@ -8684,9 +8565,8 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_
     equity   = [capital]
     trades_out: List[Trade] = []
     open_pos: Dict[str, OpenPosition] = {}
-    # ══ [RE-ENTRY COOLDOWN] Track last exit bar & timestamp per symbol ══
+    # ══ [RE-ENTRY COOLDOWN] Track last exit bar per symbol ══
     last_exit_ci: Dict[str, int] = {}
-    last_exit_ns: Dict[str, int] = {}
     # ══ [BACKTEST REALISM] Precompute which entries actually fill ══
     # When SIMULATE_LIVE_FAITHFULLY, use the LIVE entry timeout
     # (PO_MAX_WAIT_S seconds converted to bars) instead of the
@@ -8715,29 +8595,7 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_
     _td_enabled = _sim_live and bool(getattr(CFG, 'ENTRY_TIME_DECAY', False))
 
     # ══ [PARITY] Watch mode → use _precompute_watch_fills ══
-    if assets_by_phase is not None:
-        fill_map = {}
-        _by_ph = defaultdict(list)
-        for _si, _sg in enumerate(signals):
-            _by_ph[int(getattr(_sg, 'phase', 0))].append((_si, _sg))
-        for _ph, _lst in _by_ph.items():
-            _ph_sigs = [_sg for _, _sg in _lst]
-            _ph_fm = precompute_entry_fills(
-                assets_by_phase[_ph], _ph_sigs,
-                max_wait_bars=_effective_wait_bars,
-                pen_bps=CFG.FILL_PENETRATION_BPS,
-                time_decay_enabled=_td_enabled,
-                time_decay_bars=(CFG.ENTRY_TIME_DECAY_BARS_1,
-                                 CFG.ENTRY_TIME_DECAY_BARS_2,
-                                 CFG.ENTRY_TIME_DECAY_BARS_3),
-                time_decay_mults=(CFG.ENTRY_TIME_DECAY_MULT_1,
-                                  CFG.ENTRY_TIME_DECAY_MULT_2,
-                                  CFG.ENTRY_TIME_DECAY_MULT_3),
-                use_time_decay_price=_td_enabled,
-            )
-            for _li, (_orig_si, _) in enumerate(_lst):
-                fill_map[_orig_si] = _ph_fm.get(_li)
-    elif (not WATCH_REMOVED) and getattr(CFG, 'WATCH_MODE_ENABLED', False):
+    if (not WATCH_REMOVED) and getattr(CFG, 'WATCH_MODE_ENABLED', False):
         fill_map = _precompute_watch_fills(assets, signals)
         log.info("  [Backtest Watch] using watch-then-trigger parity "
                  "logic (proximity + structure + dynamic offset)")
@@ -8802,7 +8660,7 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_
         peak_cap= max(peak_cap, capital)
         equity.append(capital)
 
-        lr = float(np.log(max((cap0+net)/cap0, 1e-9))) if cap0>0 else 0.
+        lr = float(np.log((cap0+net)/cap0)) if cap0>0 else 0.
         lw = (pos.pos_size*pos.entry_px) > (adv_here*24*CFG.MAX_ADV_FRACTION)
 
         trades_out.append(Trade(
@@ -8913,26 +8771,16 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_
 
         # 1. تحديث ومراقبة الفضاء للمراكز المفتوحة (التقدم في الزمكان)
         to_close = []
-        _sig_entry_ns = _ts_to_ns(sig.timestamp) + int(CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 14400) * 1_000_000_000
         for sym, pos in open_pos.items():
-            if assets_by_phase is not None:
-                _pos_ph = int(getattr(pos, 'phase', 0))
-                ad = assets_by_phase[_pos_ph][sym]
-                ep, er, ec, ex_ns = _advance_until_ts(
-                    pos, ad, _sig_entry_ns, partial_cb=_partial_tp,
-                    opp_by_sym_ci=_opp_by_sym_ci
-                )
-            else:
-                ad = assets[sym]
-                toci = _ts_to_ci(ad, sig.timestamp)
-                ep, er, ec = _advance(pos, ad, toci, partial_cb=_partial_tp,
-                                       opp_by_sym_ci=_opp_by_sym_ci)
-                ex_ns = _ts_to_ns(ad.timestamps[min(max(ec, 0), len(ad.timestamps) - 1)]) if ep > 0 else 0
+            ad   = assets[sym]
+            toci = _ts_to_ci(ad, sig.timestamp)
+            ep, er, ec = _advance(pos, ad, toci, partial_cb=_partial_tp,
+                                   opp_by_sym_ci=_opp_by_sym_ci)
             if ep > 0:
                 _close(pos, ad, ep, er, ec)
                 to_close.append(sym)
+                # ══ [RE-ENTRY COOLDOWN] Record exit bar ══
                 last_exit_ci[sym] = int(ec)
-                last_exit_ns[sym] = int(ex_ns)
         for sym in to_close:
             del open_pos[sym]
 
@@ -9034,17 +8882,12 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_
 
         # ══ [RE-ENTRY COOLDOWN] Block re-entry too soon after exit ══
         if CFG.REENTRY_COOLDOWN_ENABLED:
-            if assets_by_phase is not None and float(getattr(CFG, 'STRIDED_4H_COOLDOWN_HOURS', 0.0) or 0.0) > 0.0:
-                _cd_ns = int(float(CFG.STRIDED_4H_COOLDOWN_HOURS) * 3600.0 * 1_000_000_000)
-                if (_sig_entry_ns - last_exit_ns.get(sym, -10**19)) < _cd_ns:
-                    continue
-            else:
-                _last = last_exit_ci.get(sym, -10**9)
-                if (sig.close_idx - _last) < CFG.REENTRY_COOLDOWN_BARS:
-                    log.debug(f"[Cooldown] {sym} blocked "
-                              f"(exit@{_last}, sig@{sig.close_idx}, "
-                              f"need≥{CFG.REENTRY_COOLDOWN_BARS})")
-                    continue
+            _last = last_exit_ci.get(sym, -10**9)
+            if (sig.close_idx - _last) < CFG.REENTRY_COOLDOWN_BARS:
+                log.debug(f"[Cooldown] {sym} blocked "
+                          f"(exit@{_last}, sig@{sig.close_idx}, "
+                          f"need≥{CFG.REENTRY_COOLDOWN_BARS})")
+                continue
 
         # تراجع المحفظة (Drawdown Factor)
         drawdown = (peak_cap - capital) / (peak_cap + 1e-12)
@@ -9059,8 +8902,7 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_
         )
         if too_corr: continue
 
-        _sig_phase = int(getattr(sig, 'phase', 0))
-        ad = assets_by_phase[_sig_phase][sym] if assets_by_phase is not None else assets[sym]
+        ad = assets[sym]
 
         # ══ [UNIFIED ENTRY] Look up Stage 1 or Stage 2 ══
         fill_info = fill_map.get(sig_i)
@@ -9071,7 +8913,7 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_
         _stage2_sl = _stage2_tp = _stage2_sl_dist = None
 
         if len(fill_info) >= 2 and isinstance(fill_info[0], str):
-            if fill_info[0] == 'S1':
+            if fill_info[0] in ('S1', 'EXH'):
                 _, opt_ci, opt_px = fill_info
             elif fill_info[0] == 'S2':
                 _, opt_ci, opt_px, _stage2_sl, _stage2_tp, _stage2_sl_dist \
@@ -9102,7 +8944,8 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_
         # ══ [SUB-BARS] Find the sub-bar within the entry bar where
         # the limit was first touched. This is used by _advance to
         # start SL/TP checks AFTER the fill (not before).
-        _is_mkt_entry = bool(
+        _is_exh_entry = (isinstance(fill_info, tuple) and len(fill_info) >= 1 and fill_info[0] == 'EXH')
+        _is_mkt_entry = _is_exh_entry or bool(
             getattr(CFG, 'PARITY_STRICT_BACKTEST', True)
             and getattr(CFG, 'LIVE_ENTRY_MARKETABLE', True)
             and not getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False)
@@ -9129,8 +8972,9 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_
 
         # [REV-FIX v1] reversal-confirm: SL/TP are evaluated only from the
         # entry sub-bar (after the confirm), never from the touch sub-bar.
-        if (getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False)
-                and isinstance(fill_info, tuple) and fill_info[0] == 'S1'):
+        if ((getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False)
+                or getattr(CFG, 'EXHAUSTION_ENTRY_ENABLED', False))
+                and isinstance(fill_info, tuple) and fill_info[0] in ('S1', 'EXH')):
             _rk = (str(sym), int(sig.close_idx))
             if _rk in _REV_ENTRY_SUB:
                 opt_sub_idx = int(_REV_ENTRY_SUB[_rk])
@@ -9237,7 +9081,7 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_
         # LIQ_FALLBACK_MMR (2%) as a proxy — same as live's fallback.
         if _sim_live and getattr(CFG, 'LIQ_ENABLED', True):
             _mmr = float(CFG.LIQ_FALLBACK_MMR)
-            _sl_frac_max = float(getattr(CFG, 'MAX_SL_FRAC', 0.015)) * float(getattr(CFG, 'SL_WIDEN_MULT', 1.0))
+            _sl_frac_max = delta / max(opt_px, 1e-12)
             _lev_by_liq = compute_max_leverage_by_liq(
                 sl_frac_max=_sl_frac_max,
                 mmr=_mmr,
@@ -9269,7 +9113,18 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_
         not_ = qty * opt_px
 
         if not_ < CFG.MIN_NOTIONAL:
-            continue
+            _rec_ok = False
+            if getattr(CFG, 'LIVE_RECOVERY_FLOOR_ENABLED', True) and max_notional >= CFG.MIN_NOTIONAL * 1.02:
+                _min_not_bt = CFG.MIN_NOTIONAL * 1.02
+                _rec_qty = _min_not_bt / opt_px
+                _rec_risk = _rec_qty * delta
+                if _rec_risk <= equity_base * float(getattr(CFG, 'LIVE_RECOVERY_MAX_RISK_FRAC', 0.08)):
+                    qty = _rec_qty
+                    not_ = _min_not_bt
+                    risk_frac = _rec_risk / max(equity_base, 1e-9)
+                    _rec_ok = True
+            if not _rec_ok:
+                continue
 
         # Store risk_frac for heat accounting
         sig.dynamic_risk = float(risk_frac)   # ← critical: heat tracking uses this
@@ -9296,7 +9151,17 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_
 
         not_ = qty * eff_px
 
-        if not_ < CFG.MIN_NOTIONAL: continue
+        if not_ < CFG.MIN_NOTIONAL:
+            _rec_ok2 = False
+            if getattr(CFG, 'LIVE_RECOVERY_FLOOR_ENABLED', True) and max_notional >= CFG.MIN_NOTIONAL * 1.02:
+                _min_not_bt2 = CFG.MIN_NOTIONAL * 1.02
+                _rec_qty2 = _min_not_bt2 / eff_px
+                if (_rec_qty2 * delta) <= equity_base * float(getattr(CFG, 'LIVE_RECOVERY_MAX_RISK_FRAC', 0.08)):
+                    qty = _rec_qty2
+                    not_ = _min_not_bt2
+                    _rec_ok2 = True
+            if not _rec_ok2:
+                continue
 
         # ══ [DYNAMIC TRAIL] compute σ-scaled trail params at entry ══
         entry_fi = max(0, min(opt_ci - ad.feat_start,
@@ -9320,28 +9185,16 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest", assets_by_
             trail_peak_R=0.0,
             entry_sub_idx=opt_sub_idx,
             entry_is_taker=_is_mkt_entry,
-            phase=_sig_phase,
-            sub_cursor=(opt_sub_idx + 1 if opt_sub_idx >= 0 else 0),
         )
 
     for sym, pos in list(open_pos.items()):
-        if assets_by_phase is not None:
-            ad = assets_by_phase[int(getattr(pos, 'phase', 0))][sym]
-            _ep_f, _er_f, _ec_f, _ = _advance_until_ts(
-                pos, ad, 10**19, partial_cb=_partial_tp,
-                opp_by_sym_ci=_opp_by_sym_ci
-            )
-        else:
-            ad = assets[sym]
-            _ep_f, _er_f, _ec_f = _advance(
-                pos, ad, len(ad.closes) - 1, partial_cb=_partial_tp,
-                opp_by_sym_ci=_opp_by_sym_ci
-            )
-        if _ep_f > 0:
-            _close(pos, ad, _ep_f, _er_f, _ec_f)
-        else:
-            ep = ad.closes[-1]
-            _close(pos, ad, ep, "EndOfData", len(ad.closes) - 1)
+        ad = assets[sym]
+        # [N6-FIX] simulate SL/TP/MaxHold on remaining bars before
+        # closing at the final price. Matches live broker behaviour.
+        _advance(pos, ad, len(ad.closes) - 1, partial_cb=_partial_tp,
+                 opp_by_sym_ci=_opp_by_sym_ci)
+        ep = ad.closes[-1]
+        _close(pos, ad, ep, "EndOfData", len(ad.closes)-1)
 
     return trades_out, equity
 
@@ -10917,39 +10770,11 @@ def run_backtest(cfg):
     syms = scan_top_assets(exchange, cfg.n_assets)
 
     log.info("§2  جلب البيانات (متوازٍ)...")
-    _use_strided = bool(getattr(CFG, 'STRIDED_4H_ENABLED', True) and cfg.timeframe == "4h")
-    raw_by_phase = None
-    if _use_strided:
-        log.info("  [Strided-4H] Fetching 1h bars + 5m sub-bars for 4-phase 4h streams...")
-        raw_1h = fetch_all(syms, exchange, "1h", cfg.history_days, workers=5)
-        if not raw_1h: log.error("لا بيانات."); return
-        raw_sub = {}
-        _sub_tf_st = _get_subbars_tf(cfg.timeframe)
-        if _sub_tf_st and getattr(CFG, 'SUBBARS_ENABLED', True):
-            with ThreadPoolExecutor(max_workers=5) as _ex_s:
-                _fs = {_ex_s.submit(_load_cached_sub, _s, exchange, _sub_tf_st, cfg.history_days): _s
-                       for _s in raw_1h.keys()}
-                for _f in as_completed(_fs):
-                    _sym_s = _fs[_f]
-                    try:
-                        _df_s = _f.result()
-                        if _df_s is not None and len(_df_s) > 0:
-                            raw_sub[_sym_s] = _df_s
-                    except Exception:
-                        pass
-        raw_by_phase = {0: {}, 1: {}, 2: {}, 3: {}}
-        for _ph in (0, 1, 2, 3):
-            for _sym_r, _df_r in raw_1h.items():
-                _df_ph = _resample_1h_to_strided_4h(_df_r, _ph, is_live=False)
-                if _df_ph is not None and len(_df_ph) >= CFG.N + CFG.W + 100:
-                    raw_by_phase[_ph][_sym_r] = _df_ph
-        raw = raw_by_phase[0]
-        if not raw: log.error("لا بيانات بعد التجميع."); return
-    else:
-        raw, raw_sub = fetch_all_with_subbars(
-            syms, exchange, cfg.timeframe, cfg.history_days, workers=5
-        )
-        if not raw: log.error("لا بيانات."); return
+    # ══ [SUB-BARS] Fetch main + sub together ══
+    raw, raw_sub = fetch_all_with_subbars(
+        syms, exchange, cfg.timeframe, cfg.history_days, workers=5
+    )
+    if not raw: log.error("لا بيانات."); return
 
     # [ccxt 4.x FIX] Prefetch leverage tiers for all symbols
     try:
@@ -11065,100 +10890,46 @@ def run_backtest(cfg):
         elapsed = time.time() - t_start
         log.info(f"  [Serial] done in {elapsed:.1f}s")
 
-    assets_by_phase = None
-    if raw_by_phase is not None:
-        assets_by_phase = {0: assets, 1: {}, 2: {}, 3: {}}
-        _all_ph_tasks = [
-            (_ph, _s, (_s, _dfp, cfg.INITIAL_CAPITAL, cfg.timeframe, cfg_dict,
-                       raw_sub.get(_s) if raw_sub else None))
-            for _ph in (1, 2, 3)
-            for _s, _dfp in raw_by_phase[_ph].items()
-        ]
-        if cfg.PARALLEL_PROCESSING and len(_all_ph_tasks) > 1:
-            _n_w_p = cfg.PARALLEL_WORKERS or min(os.cpu_count() or 4, 8)
-            log.info(f"  [Strided-4H] Processing Phases 1-3 ({len(_all_ph_tasks)} tasks in 1 pool, workers={_n_w_p})...")
-            import multiprocessing as mp
-            _mp_ctx_p = mp.get_context('spawn')
-            with ProcessPoolExecutor(max_workers=_n_w_p, mp_context=_mp_ctx_p,
-                                     initializer=_worker_init, initargs=(cfg_dict,)) as _ex_p:
-                _fut_map = {_ex_p.submit(_process_asset_worker, _t): _ph for _ph, _s, _t in _all_ph_tasks}
-                for _fut in as_completed(_fut_map):
-                    _ph = _fut_map[_fut]
-                    try:
-                        _s, _ad, _err, _ = _fut.result()
-                        if not _err and _ad is not None:
-                            assets_by_phase[_ph][_s] = _ad
-                    except Exception:
-                        pass
-        else:
-            for _ph, _s, _t in _all_ph_tasks:
-                _dfp = _t[1]
-                _ad = _load_asset_cache(_s, cfg.timeframe, _dfp, cfg)
-                if _ad is None:
-                    _ad = process_asset(_s, _dfp, current_capital=cfg.INITIAL_CAPITAL,
-                                        sub_df=_t[5])
-                    if _ad is not None:
-                        _save_asset_cache(_s, cfg.timeframe, _dfp, _ad, cfg)
-                if _ad is not None:
-                    assets_by_phase[_ph][_s] = _ad
-        for _ph in (1, 2, 3):
-            log.info(f"  [Strided-4H] Phase {_ph} ready: {len(assets_by_phase[_ph])} assets")
-
     log.info("§4  مصفوفة الارتباط...")
     corr_matrix = precompute_correlations(assets)
     n_pairs = sum(1 for v in corr_matrix.values() if v > cfg.CORRELATION_THRESHOLD)
     log.info(f"  أزواج مرتبطة (ρ>{cfg.CORRELATION_THRESHOLD}): {n_pairs//2}")
 
     log.info("§5  بناء الإشارات (①②④⑤ مُفعَّلة)...")
+    # ══ [FILTER] إعادة تعيين العدّاد قبل البناء ══
     _filter_reset_stats()
-    if assets_by_phase is not None:
-        if CFG.RULE_FILTER_ENABLED:
-            compute_rule_thresholds(assets_by_phase[0])
-        sigs = []
-        for _ph in (0, 1, 2, 3):
-            _ph_assets = assets_by_phase[_ph]
-            if not _ph_assets:
+    sigs = build_signals(assets)
+    sigs = deduplicate_signals(sigs)
+
+
+    # ══ [SING-TIMING] تقرير حالة الرنين على الإشارات ══
+    if getattr(CFG, 'SING_TIMING_ENABLED', False):
+        _sng_stats = {"DORMANT": 0, "EMERGING": 0, "ACTIVE": 0,
+                       "DECAYING": 0, "INVALID": 0}
+        for _s in sigs:
+            _ad_s = assets.get(_s.symbol)
+            if _ad_s is None:
                 continue
-            _sp = deduplicate_signals(build_signals(_ph_assets))
-            for _sg in _sp:
-                _sg.phase = _ph
-            if CFG.RULE_FILTER_ENABLED:
-                _sp = filter_signals_rules(_sp, _ph_assets)
-            if CFG.ML_FILTER_ENABLED:
-                _sp = filter_signals_ml(_sp, _ph_assets)
-            log.info(f"  [Strided-4H] Phase {_ph}: {len(_sp):,} signals")
-            sigs.extend(_sp)
-        sigs.sort(key=lambda s: (s.timestamp, -s.score))
-    else:
-        sigs = build_signals(assets)
-        sigs = deduplicate_signals(sigs)
+            try:
+                _st, _ = _resonance_state_for_direction(
+                    _ad_s, int(_s.feat_idx), _s.action, CFG
+                )
+                _sng_stats[_st] = _sng_stats.get(_st, 0) + 1
+            except Exception:
+                pass
+        _tot = sum(_sng_stats.values()) or 1
+        log.info(f"  [Sing-Timing] Distribution on signals:")
+        for _st_name, _cnt in _sng_stats.items():
+            log.info(f"    {_st_name:10s}: {_cnt:5d} "
+                     f"({_cnt/_tot*100:.1f}%)")
 
-        if getattr(CFG, 'SING_TIMING_ENABLED', False):
-            _sng_stats = {"DORMANT": 0, "EMERGING": 0, "ACTIVE": 0,
-                           "DECAYING": 0, "INVALID": 0}
-            for _s in sigs:
-                _ad_s = assets.get(_s.symbol)
-                if _ad_s is None:
-                    continue
-                try:
-                    _st, _ = _resonance_state_for_direction(
-                        _ad_s, int(_s.feat_idx), _s.action, CFG
-                    )
-                    _sng_stats[_st] = _sng_stats.get(_st, 0) + 1
-                except Exception:
-                    pass
-            _tot = sum(_sng_stats.values()) or 1
-            log.info(f"  [Sing-Timing] Distribution on signals:")
-            for _st_name, _cnt in _sng_stats.items():
-                log.info(f"    {_st_name:10s}: {_cnt:5d} "
-                         f"({_cnt/_tot*100:.1f}%)")
+    # ══ [Rule Filter] ══
+    if CFG.RULE_FILTER_ENABLED:
+        compute_rule_thresholds(assets)
+        sigs = filter_signals_rules(sigs, assets)
 
-        if CFG.RULE_FILTER_ENABLED:
-            compute_rule_thresholds(assets)
-            sigs = filter_signals_rules(sigs, assets)
-
-        if CFG.ML_FILTER_ENABLED:
-            sigs = filter_signals_ml(sigs, assets)
+    if CFG.ML_FILTER_ENABLED:
+        sigs = filter_signals_ml(sigs, assets)
 
     log.info(f"  ✔ {len(sigs):,} إشارة")
 
@@ -11172,7 +10943,7 @@ def run_backtest(cfg):
     log.info(f"  BUY={buy_sigs:,} | SELL={sell_sigs:,} (Λ={cfg.COSMOLOGICAL_CONSTANT})")
 
     log.info("§6  محاكاة المحفظة متعددة المراكز...")
-    trades, equity = simulate_portfolio(sigs, assets, corr_matrix, "backtest", assets_by_phase=assets_by_phase)
+    trades, equity = simulate_portfolio(sigs, assets, corr_matrix, "backtest")
     log.info(f"  ✔ {len(trades):,} صفقة")
 
     m = compute_metrics(trades, equity, cfg.INITIAL_CAPITAL)
@@ -11886,7 +11657,7 @@ def compute_max_leverage_by_liq(sl_frac_max: float, mmr: float,
     """
     s = max(sl_frac_max * safety_mult, 1e-6)
     m = max(float(mmr), 0.0)
-    denom = 1.0 - (1.0 - m) * (1.0 - s)
+    denom = m + s * (1.0 + m)
     if denom <= 1e-9:
         return 1
     _raw = int(np.floor(1.0 / denom))
@@ -12121,6 +11892,10 @@ def _place_protective_orders(exchange, sym: str, pos: Dict) -> bool:
         sl = float(pos.get('sl') or 0)
         tp = float(pos.get('tp1') or 0)
         qty = float(pos.get('qty') or 0)
+        if getattr(CFG, 'SLICER_ENABLED', True) and qty > 0 and sl > 0:
+            _caps_p = _get_symbol_order_caps(exchange, sym, sl, is_market_like=True)
+            if qty > _caps_p['max_qty']:
+                return _place_split_protective_orders(exchange, sym, pos)
         if action not in ('BUY', 'SELL') or sl <= 0 or tp <= 0 or qty <= 0:
             return False
 
@@ -12260,87 +12035,12 @@ def _place_protective_orders(exchange, sym: str, pos: Dict) -> bool:
         # SL — place only if missing
         # ══════════════════════════════════════════════════════════════
         _use_sl_limit = bool(getattr(CFG, 'PROTECTIVE_SL_USE_LIMIT', True))
-        _sl_buf = float(getattr(CFG, 'PROTECTIVE_SL_LIMIT_BUFFER_FRAC', 0.002))
+        _sl_buf_base = float(getattr(CFG, 'PROTECTIVE_SL_LIMIT_BUFFER_FRAC', 0.002))
+        _sb_pos = float(pos.get('_sigma_bar') or 0.0)
+        _sl_buf_cap = max(_dynamic_fallback_sl_frac(_sb_pos if _sb_pos > 0 else None), 1.5 * _sb_pos)
+        _sl_buf_cap = min(0.05, max(0.015, _sl_buf_cap))
+        _sl_buf = min(_sl_buf_cap, max(_sl_buf_base, 0.5 * _sb_pos)) if _sb_pos > 0 else _sl_buf_base
 
-        if not placed['sl'] and _use_sl_limit:
-            # ══ [SL LIMIT] STOP_LIMIT with bounded slippage ══
-            if close_side == 'sell':
-                _lim_px = sl * (1.0 - _sl_buf)
-            else:
-                _lim_px = sl * (1.0 + _sl_buf)
-            try:
-                _lim_px = float(exchange.price_to_precision(sym, _lim_px))
-            except Exception:
-                pass
-            for attempt in range(max_retries):
-                try:
-                    exchange.create_order(
-                        sym, 'STOP', close_side, qty, _lim_px,
-                        params={'stopPrice': sl,
-                                'reduceOnly': True,
-                                'workingType': wt,
-                                'timeInForce': 'GTC'})
-                    placed['sl'] = True
-                    log.info(f"[Prot] {sym} SL STOP_LIMIT "
-                             f"trigger={sl:.6f} limit={_lim_px:.6f} "
-                             f"(buf={_sl_buf*100:.2f}%)")
-                    break
-                except Exception as e:
-                    log.debug(f"[Prot] {sym} STOP_LIMIT "
-                              f"attempt {attempt+1} failed: {e}")
-                    # Fallback to STOP_MARKET if STOP_LIMIT rejected
-                    if attempt == max_retries - 1:
-                        log.warning(f"[Prot] {sym} STOP_LIMIT failed, "
-                                    f"falling back to STOP_MARKET")
-                        try:
-                            exchange.create_order(
-                                sym, 'STOP_MARKET', close_side, qty, None,
-                                params={'stopPrice': sl,
-                                        'reduceOnly': True,
-                                        'workingType': wt})
-                            placed['sl'] = True
-                            log.info(f"[Prot] {sym} SL STOP_MARKET "
-                                     f"(fallback) @ {sl:.6f}")
-                            break
-                        except Exception as e2:
-                            log.debug(f"[Prot] {sym} STOP_MARKET "
-                                      f"attempt {attempt+1} failed: {e2}")
-        elif not placed['sl']:
-            # ── Legacy STOP_MARKET path (PROTECTIVE_SL_USE_LIMIT=False) ──
-            for attempt in range(max_retries):
-                try:
-                    exchange.create_order(
-                        sym, 'STOP_MARKET', close_side, None, None,
-                        params={'stopPrice': sl,
-                                'closePosition': True,
-                                'workingType': wt})
-                    placed['sl'] = True
-                    log.info(f"[Prot] {sym} SL placed @ {sl:.6f} "
-                             f"(closePosition)")
-                    break
-                except Exception as e:
-                    log.debug(f"[Prot] {sym} SL closePosition "
-                              f"attempt {attempt+1} failed: {e}")
-                    try:
-                        exchange.create_order(
-                            sym, 'STOP_MARKET', close_side, qty, None,
-                            params={'stopPrice': sl,
-                                    'reduceOnly': True,
-                                    'workingType': wt})
-                        placed['sl'] = True
-                        log.info(f"[Prot] {sym} SL placed @ {sl:.6f} "
-                                 f"(reduceOnly)")
-                        break
-                    except Exception as e2:
-                        log.debug(f"[Prot] {sym} SL reduceOnly "
-                                  f"attempt {attempt+1} failed: {e2}")
-        else:
-            log.debug(f"[Prot] {sym} SL already present @ "
-                      f"{_ex_sl:.6f} -- kept")
-
-        # ══════════════════════════════════════════════════════════════
-        # Partial TP — place only if enabled and missing
-        # ══════════════════════════════════════════════════════════════
         _partial_qty = _snap_q(qty * _partial_pct) if _partial_enabled else 0.0
         _full_qty = (_snap_q(max(0.0, qty - _partial_qty))
                      if _partial_enabled else qty)
@@ -12349,59 +12049,138 @@ def _place_protective_orders(exchange, sym: str, pos: Dict) -> bool:
             _partial_qty = 0.0
             _full_qty = qty
 
-        if _partial_enabled and not placed['partial_tp'] and _partial_qty > 0:
+        def _do_place_sl() -> bool:
+            if placed['sl']:
+                log.debug(f"[Prot] {sym} SL already present @ {_ex_sl:.6f} -- kept")
+                return True
+            if _use_sl_limit:
+                _lim_px = sl * (1.0 - _sl_buf) if close_side == 'sell' else sl * (1.0 + _sl_buf)
+                try:
+                    _lim_px = float(exchange.price_to_precision(sym, _lim_px))
+                except Exception:
+                    pass
+                for attempt in range(max_retries):
+                    try:
+                        _slicer_throttle_order_rate()
+                        exchange.create_order(
+                            sym, 'STOP', close_side, qty, _lim_px,
+                            params={'stopPrice': sl, 'reduceOnly': True,
+                                    'workingType': wt, 'timeInForce': 'GTC'})
+                        log.info(f"[Prot] {sym} SL STOP_LIMIT trigger={sl:.6f} limit={_lim_px:.6f} (buf={_sl_buf*100:.2f}%)")
+                        return True
+                    except Exception as e:
+                        log.debug(f"[Prot] {sym} STOP_LIMIT attempt {attempt+1} failed: {e}")
+                        if attempt == max_retries - 1:
+                            log.warning(f"[Prot] {sym} STOP_LIMIT failed, falling back to STOP_MARKET")
+                            try:
+                                _slicer_throttle_order_rate()
+                                exchange.create_order(
+                                    sym, 'STOP_MARKET', close_side, qty, None,
+                                    params={'stopPrice': sl, 'reduceOnly': True, 'workingType': wt})
+                                log.info(f"[Prot] {sym} SL STOP_MARKET (fallback) @ {sl:.6f}")
+                                return True
+                            except Exception as e2:
+                                log.debug(f"[Prot] {sym} STOP_MARKET attempt {attempt+1} failed: {e2}")
+            else:
+                for attempt in range(max_retries):
+                    try:
+                        _slicer_throttle_order_rate()
+                        exchange.create_order(
+                            sym, 'STOP_MARKET', close_side, None, None,
+                            params={'stopPrice': sl, 'closePosition': True, 'workingType': wt})
+                        log.info(f"[Prot] {sym} SL placed @ {sl:.6f} (closePosition)")
+                        return True
+                    except Exception as e:
+                        log.debug(f"[Prot] {sym} SL closePosition attempt {attempt+1} failed: {e}")
+                        try:
+                            _slicer_throttle_order_rate()
+                            exchange.create_order(
+                                sym, 'STOP_MARKET', close_side, qty, None,
+                                params={'stopPrice': sl, 'reduceOnly': True, 'workingType': wt})
+                            log.info(f"[Prot] {sym} SL placed @ {sl:.6f} (reduceOnly)")
+                            return True
+                        except Exception as e2:
+                            log.debug(f"[Prot] {sym} SL reduceOnly attempt {attempt+1} failed: {e2}")
+            return False
+
+        def _do_place_partial_tp() -> bool:
+            if not _partial_enabled:
+                return False
+            if placed['partial_tp']:
+                log.debug(f"[Prot] {sym} PARTIAL-TP already present @ {_ex_tp_partial:.6f} -- kept")
+                return True
+            if _partial_qty <= 0:
+                return False
             for attempt in range(max_retries):
                 try:
+                    _slicer_throttle_order_rate()
                     exchange.create_order(
-                        sym, 'TAKE_PROFIT_MARKET', close_side,
-                        _partial_qty, None,
-                        params={'stopPrice': _partial_price,
-                                'reduceOnly': True,
-                                'workingType': wt})
-                    placed['partial_tp'] = True
-                    log.info(f"[Prot] {sym} PARTIAL-TP placed @ "
-                             f"{_partial_price:.6f} qty={_partial_qty:.6f} "
-                             f"({_partial_pct*100:.0f}%)")
-                    break
+                        sym, 'TAKE_PROFIT_MARKET', close_side, _partial_qty, None,
+                        params={'stopPrice': _partial_price, 'reduceOnly': True, 'workingType': wt})
+                    log.info(f"[Prot] {sym} PARTIAL-TP placed @ {_partial_price:.6f} qty={_partial_qty:.6f} ({_partial_pct*100:.0f}%)")
+                    return True
                 except Exception as e:
-                    log.debug(f"[Prot] {sym} partial-TP attempt "
-                              f"{attempt+1} failed: {e}")
-            if not placed['partial_tp']:
-                log.warning(f"[Prot] {sym} partial-TP rejected -- "
-                            f"falling back to full-qty TP only")
-                _partial_enabled = False
-        elif _partial_enabled and placed['partial_tp']:
-            log.debug(f"[Prot] {sym} PARTIAL-TP already present @ "
-                      f"{_ex_tp_partial:.6f} -- kept")
+                    log.debug(f"[Prot] {sym} partial-TP attempt {attempt+1} failed: {e}")
+            log.warning(f"[Prot] {sym} partial-TP rejected -- falling back to full-qty TP only")
+            return False
 
-        pos['_broker_partial'] = bool(placed['partial_tp'])
-
-        # ══════════════════════════════════════════════════════════════
-        # Full TP — place only if missing
-        # ══════════════════════════════════════════════════════════════
-        if not placed['tp']:
-            _tp_close_pos = (not _partial_enabled)
-            _tp_qty = None if _tp_close_pos else _full_qty
+        def _do_place_full_tp(use_close_pos: bool, tp_q: float) -> bool:
+            if placed['tp']:
+                log.debug(f"[Prot] {sym} FULL-TP already present @ {_ex_tp_full:.6f} -- kept")
+                return True
+            _tq = None if use_close_pos else tp_q
             for attempt in range(max_retries):
                 try:
                     params_tp = {'stopPrice': tp, 'workingType': wt}
-                    if _tp_close_pos:
+                    if use_close_pos:
                         params_tp['closePosition'] = True
                     else:
                         params_tp['reduceOnly'] = True
-                    exchange.create_order(
-                        sym, 'TAKE_PROFIT_MARKET', close_side,
-                        _tp_qty, None, params=params_tp)
-                    placed['tp'] = True
-                    log.info(f"[Prot] {sym} FULL-TP placed @ {tp:.6f} "
-                             f"({'closePosition' if _tp_close_pos else 'reduceOnly'})")
-                    break
+                    _slicer_throttle_order_rate()
+                    exchange.create_order(sym, 'TAKE_PROFIT_MARKET', close_side, _tq, None, params=params_tp)
+                    log.info(f"[Prot] {sym} FULL-TP placed @ {tp:.6f} ({'closePosition' if use_close_pos else 'reduceOnly'})")
+                    return True
                 except Exception as e:
-                    log.debug(f"[Prot] {sym} full-TP attempt "
-                              f"{attempt+1} failed: {e}")
-        else:
-            log.debug(f"[Prot] {sym} FULL-TP already present @ "
-                      f"{_ex_tp_full:.6f} -- kept")
+                    log.debug(f"[Prot] {sym} full-TP attempt {attempt+1} failed: {e}")
+            return False
+
+        # Parallelize missing legs simultaneously
+        with ThreadPoolExecutor(max_workers=3) as _px_ex:
+            _f_sl = _px_ex.submit(_do_place_sl)
+            _f_ptp = _px_ex.submit(_do_place_partial_tp) if _partial_enabled else None
+            _f_ftp = _px_ex.submit(_do_place_full_tp, (not _partial_enabled), _full_qty)
+            placed['sl'] = _f_sl.result()
+            if _f_ptp is not None:
+                placed['partial_tp'] = _f_ptp.result()
+            placed['tp'] = _f_ftp.result()
+
+        if _partial_enabled and not placed['partial_tp']:
+            _partial_enabled = False
+            if not placed['tp']:
+                placed['tp'] = _do_place_full_tp(True, qty)
+        pos['_broker_partial'] = bool(placed['partial_tp'])
+
+        _prot_uid_base = str(pos.get('order_uid') or pos.get('_sym') or sym)
+        if placed['sl'] and _ex_sl is None:
+            _audit_emit_order(
+                f"{_prot_uid_base}_SL", pos.get('opp_id', ''), sym, 'PROTECTIVE_SL',
+                'OPEN', side=close_side, order_type=('STOP' if _use_sl_limit else 'STOP_MARKET'),
+                requested_qty=qty, stop_price=sl,
+                exec_mode=('stop_limit' if _use_sl_limit else 'stop_market'),
+                note=f"buf={_sl_buf*100:.2f}%",
+            )
+        if placed['partial_tp'] and _ex_tp_partial is None:
+            _audit_emit_order(
+                f"{_prot_uid_base}_PTP", pos.get('opp_id', ''), sym, 'PROTECTIVE_PARTIAL_TP',
+                'OPEN', side=close_side, order_type='TAKE_PROFIT_MARKET',
+                requested_qty=_partial_qty, stop_price=_partial_price,
+            )
+        if placed['tp'] and _ex_tp_full is None:
+            _audit_emit_order(
+                f"{_prot_uid_base}_TP", pos.get('opp_id', ''), sym, 'PROTECTIVE_TP',
+                'OPEN', side=close_side, order_type='TAKE_PROFIT_MARKET',
+                requested_qty=(_full_qty if _partial_enabled else qty), stop_price=tp,
+            )
 
         _ok = (placed['sl'] and placed['tp']
                and (placed['partial_tp'] or not _partial_enabled))
@@ -12892,10 +12671,13 @@ def execute_post_only(exchange, symbol: str, side: str, qty: float,
             if _fixed:
                 target = float(fixed_target)
             elif cross_spread:
-                # Marketable limit — cross the spread for immediate fill.
-                # SELL exits: at best_bid. BUY exits: at best_ask.
-                _base = last_ask if side == 'buy' else last_bid
-                target = float(_base)
+                # Marketable limit — cross the spread with protective buffer for immediate fill.
+                _cbuf = float(getattr(CFG, 'PO_EXIT_CROSS_BUFFER_BPS', 25.0)) * 1e-4
+                _base = (last_ask * (1.0 + _cbuf)) if side == 'buy' else (last_bid * (1.0 - _cbuf))
+                try:
+                    target = float(exchange.price_to_precision(symbol, _base))
+                except Exception:
+                    target = float(_base)
             else:
                 _base = last_bid if side == 'buy' else last_ask
                 if (getattr(CFG, 'PO_USE_TICK_PENETRATION', True)
@@ -13035,7 +12817,8 @@ def execute_post_only(exchange, symbol: str, side: str, qty: float,
         if fill_ratio < 0.98 and fallback_market and remaining > 0:
             try:
                 mp = last_ask if side == 'buy' else last_bid
-                o = exchange.create_order(symbol, 'market', side, remaining)
+                _fp_rem = {'reduceOnly': True} if reduce_only else {}
+                o = exchange.create_order(symbol, 'market', side, remaining, None, params=_fp_rem)
                 fp = float(o.get('average') or mp)
                 total_cost += fp * remaining
                 total_filled += remaining
@@ -13565,8 +13348,8 @@ def reconcile_positions(exchange, open_pos_live: Dict) -> Dict:
                 'action': ex_pos['action'],
                 'entry': ex_pos['entry'],
                 'qty': ex_pos['qty'],
-                'sl': ex_pos['entry'] * (0.985 if ex_pos['action'] == 'BUY' else 1.015),
-                'tp1': ex_pos['entry'] * (1.03 if ex_pos['action'] == 'BUY' else 0.97),
+                'sl': ex_pos['entry'] * ((1.0 - _dynamic_fallback_sl_frac()) if ex_pos['action'] == 'BUY' else (1.0 + _dynamic_fallback_sl_frac())),
+                'tp1': ex_pos['entry'] * ((1.0 + _dynamic_fallback_sl_frac() * float(getattr(CFG, 'TP_MULT', 1.5))) if ex_pos['action'] == 'BUY' else (1.0 - _dynamic_fallback_sl_frac() * float(getattr(CFG, 'TP_MULT', 1.5)))),
                 'T_info': 0.0,
                 'dyn_risk': 0.01,
                 'entry_ts': time.time(),
@@ -13899,8 +13682,8 @@ def reconcile_state_machine(exchange, open_pos_live: Dict,
                     'action': ex['side'],
                     'entry': ex['entry'],
                     'qty': ex['qty'],
-                    'sl': ex['entry'] * (0.985 if ex['side'] == 'BUY' else 1.015),
-                    'tp1': ex['entry'] * (1.03 if ex['side'] == 'BUY' else 0.97),
+                    'sl': ex['entry'] * ((1.0 - _dynamic_fallback_sl_frac()) if ex['side'] == 'BUY' else (1.0 + _dynamic_fallback_sl_frac())),
+                    'tp1': ex['entry'] * ((1.0 + _dynamic_fallback_sl_frac() * float(getattr(CFG, 'TP_MULT', 1.5))) if ex['side'] == 'BUY' else (1.0 - _dynamic_fallback_sl_frac() * float(getattr(CFG, 'TP_MULT', 1.5)))),
                     'T_info': 0.0,
                     'dyn_risk': 0.01,
                     'entry_ts': time.time(),
@@ -14996,6 +14779,8 @@ def _sweep_pending_once(exchange, sym: str) -> Optional[Dict]:
     rec = _PENDING_ORDERS.get(sym)
     if rec is None:
         return None
+    if rec.get('is_sliced'):
+        return _sweep_sliced_pending_once(exchange, sym, rec)
     oid = rec.get('order_id')
     if not oid:
         return rec
@@ -15004,6 +14789,8 @@ def _sweep_pending_once(exchange, sym: str) -> Optional[Dict]:
     except Exception as e:
         log.debug(f"[Pending] fetch_order {sym} failed: {e}")
         return rec
+    prev_status = str(rec.get('status') or '')
+    prev_filled = float(rec.get('filled') or 0.0)
     status = st.get('status', 'unknown')
     fq = float(st.get('filled') or 0.0)
     fp = float(st.get('average') or st.get('price') or rec.get('price') or 0.0)
@@ -15011,6 +14798,19 @@ def _sweep_pending_once(exchange, sym: str) -> Optional[Dict]:
     rec['filled'] = fq
     rec['avg_price'] = fp
     rec['updated_ts'] = time.time()
+    if status != prev_status or abs(fq - prev_filled) > 1e-12:
+        _st_norm = ('PARTIAL' if (fq > 0 and status in ('open', 'new', 'partially_filled'))
+                    else str(status).upper())
+        if _st_norm == 'CLOSED':
+            _st_norm = 'FILLED' if fq > 0 else 'CLOSED'
+        _audit_emit_order(
+            rec.get('order_uid') or str(oid), rec.get('opp_id', ''), sym,
+            'ENTRY', _st_norm,
+            exchange_order_id=str(oid), side=rec.get('side', ''),
+            exec_mode=rec.get('execution_mode', ''),
+            requested_qty=rec.get('qty'), requested_price=rec.get('price'),
+            filled_qty=fq, avg_fill_price=fp,
+        )
     return rec
 
 
@@ -15101,13 +14901,16 @@ def _promote_pending_to_position(exchange, sym: str, rec: Dict,
         _liq_estimated = compute_liquidation_price(entry_price, rec['action'],
                                                      _lev, _mmr)
 
-    # σ-scaled trailing params at entry
+    # σ-scaled trailing params + volatility snapshot at entry
     trail_d, trail_a = (0.003, 0.004)
+    _sigma_bar_pos = 0.01
     try:
         ad = rec.get('ad_ref')
         entry_fi = int(rec.get('entry_fi') or 0)
         if ad is not None:
             trail_d, trail_a = compute_trail_params(ad, entry_fi)
+            if 0 <= entry_fi < len(ad.E_therm) and np.isfinite(ad.E_therm[entry_fi]):
+                _sigma_bar_pos = float(ad.E_therm[entry_fi])
     except Exception:
         pass
 
@@ -15124,6 +14927,7 @@ def _promote_pending_to_position(exchange, sym: str, rec: Dict,
         'leverage': int(rec.get('leverage') or 1),
         'trail_dist_frac': float(trail_d),
         'trail_activate_frac': float(trail_a),
+        '_sigma_bar': float(_sigma_bar_pos),
         'liq_price_estimated': _liq_estimated,
         'mmr': _mmr,
         'sl_dist_initial': float(abs(entry_price - adapted_sl)),
@@ -15135,6 +14939,8 @@ def _promote_pending_to_position(exchange, sym: str, rec: Dict,
         '_lo': float(entry_price),
         '_last_sub_ts': 0,
         '_sym': sym,
+        'order_uid': str(rec.get('order_uid') or ''),
+        'opp_id': str(rec.get('opp_id') or ''),
         '_orig_score': float(rec.get('_orig_score', 0.0)
                              or getattr(rec.get('signal_ref'), 'score', 0.0)),
     }
@@ -15823,7 +15629,16 @@ def monitor_pending_orders(exchange, open_pos_live: Dict,
             if _did_stage2:
                 continue
 
-            # ── Cancel + drop (السلوك الأصلي) ──
+            # ── Cancel + drop ──
+            if rec.get('is_sliced'):
+                _cancel_sliced_pending(exchange, sym, rec)
+                time.sleep(0.2)
+                _sweep_pending_once(exchange, sym)
+                rec2 = _PENDING_ORDERS.get(sym)
+                if rec2 and str(rec2.get('status')) == 'closed' and float(rec2.get('filled') or 0.0) > 0.0:
+                    _promote_pending_to_position(exchange, sym, rec2, open_pos_live)
+                _PENDING_ORDERS.pop(sym, None)
+                continue
             oid = rec.get('order_id')
             if oid:
                 try:
@@ -15850,6 +15665,9 @@ def place_pending_entry(exchange, sym: str, side: str, qty: float,
     Place a single Post-Only order and register it as pending (non-blocking).
     Returns the pending record or None on failure.
     """
+    _t_place_start = time.time()
+    _audit_uid = _AUDIT.new_order_uid(sym, 'ENTRY')
+    _audit_opp_id = str(getattr(sig, '_audit_opp_id', '') or '')
     # ══ [SING-TIMING] حساب حالة الرنين مرة واحدة، واستخدامها في
     # كل من Layer 1 (timeout) و Layer 2 (marketable). ══
     _sing_state = "DORMANT"
@@ -16061,24 +15879,109 @@ def place_pending_entry(exchange, sym: str, side: str, qty: float,
             )
             _exec_mode = "gtx"
 
+    # ══ [PHASE-3] Multi-Chunk Quantum Slicer Dispatch ══
+    if getattr(CFG, 'SLICER_ENABLED', True):
+        _use_mkt_sl = bool(getattr(CFG, 'LIVE_ENTRY_MARKETABLE', True))
+        _is_mkt_sl = (_exec_mode != "gtx") or _use_mkt_sl
+        _ob_sl = None
+        try:
+            _ob_sl = _safe_api_call(exchange, 'fetch_order_book', sym, limit=5, weight=2.0, retries=1)
+        except Exception:
+            pass
+        _ref_px_sl = float((_ob_sl['asks'][0][0] if (_ob_sl and side == 'buy') else _ob_sl['bids'][0][0])
+                           if (_ob_sl and _ob_sl.get('bids') and _ob_sl.get('asks')) else target)
+        _chunks_sl = _plan_order_chunks(
+            exchange, sym, qty, _ref_px_sl,
+            is_market_like=_is_mkt_sl, ob=_ob_sl, side=side,
+        )
+        if len(_chunks_sl) > 1:
+            if _is_mkt_sl:
+                return _execute_sliced_marketable_entry(
+                    exchange, sym, side, qty, _chunks_sl, sig, ad, leverage,
+                    timeout_s, _audit_uid, _audit_opp_id, _t_place_start,
+                )
+            return _execute_sliced_limit_entry(
+                exchange, sym, side, qty, _chunks_sl, target, sig, ad, leverage,
+                timeout_s, _audit_uid, _audit_opp_id, _t_place_start,
+            )
+
     # ══ وضع الأمر النهائي ══
     if _exec_mode == "gtx":
         _use_mkt = bool(getattr(CFG, 'LIVE_ENTRY_MARKETABLE', True))
         if not _use_mkt:
-            # Pure GTX Post-Only Maker path (matches --entry-exec maker)
-            try:
-                _t_snap = float(exchange.price_to_precision(sym, target))
-                o = exchange.create_order(
-                    sym, 'limit', side, qty, _t_snap,
-                    params={'timeInForce': 'GTX'}
-                )
-                target = _t_snap
+            # Pure GTX Post-Only Maker path with dynamic σ-scaled clamp + defer tagging
+            _gtx_target = float(target)
+            _max_clamp_bps = _compute_dynamic_clamp_bps(ad, sig)
+            if _ob_bid <= 0.0 or _ob_ask <= 0.0:
+                try:
+                    _ob_g = exchange.fetch_order_book(sym, limit=5)
+                    _ob_bid = float(_ob_g['bids'][0][0])
+                    _ob_ask = float(_ob_g['asks'][0][0])
+                except Exception:
+                    pass
+            _tick_g = _get_tick_size(exchange, sym) or (_gtx_target * 1e-5)
+
+            def _clamp_gtx(_tgt, _bb, _ba):
+                if _bb <= 0 or _ba <= 0:
+                    return _tgt, True
+                _c = _tgt
+                if side == 'buy' and _tgt >= _ba:
+                    _c = min(_bb, _ba - _tick_g)
+                elif side == 'sell' and _tgt <= _bb:
+                    _c = max(_ba, _bb + _tick_g)
+                _drift_c = abs(_tgt - _c) / max(_tgt, 1e-12) * 1e4
+                if _drift_c > _max_clamp_bps:
+                    return _c, False
+                return _c, True
+
+            _gtx_target, _clamp_ok = _clamp_gtx(_gtx_target, _ob_bid, _ob_ask)
+            if not _clamp_ok:
+                try:
+                    sig._defer_reason = f'clamp_exceeded({_max_clamp_bps:.1f}bps)'
+                except Exception:
+                    pass
                 log.info(
-                    f"[Pending] {sym} {sig.action} GTX-Maker "
-                    f"@ {target:.6f} qty={qty:.6f}"
+                    f"[Pending] {sym} GTX-Maker deferred: price crossed beyond "
+                    f"dynamic clamp ({_max_clamp_bps:.1f}bps)"
                 )
-            except Exception as e:
-                log.info(f"[Pending] {sym} GTX-Maker rejected @ {target:.6f}: {e}")
+                return None
+
+            _o_ok = False
+            for _gtx_try in range(2):
+                try:
+                    _t_snap = float(exchange.price_to_precision(sym, _gtx_target))
+                    _slicer_throttle_order_rate()
+                    o = exchange.create_order(
+                        sym, 'limit', side, qty, _t_snap,
+                        params={'timeInForce': 'GTX'}
+                    )
+                    target = _t_snap
+                    _o_ok = True
+                    log.info(
+                        f"[Pending] {sym} {sig.action} GTX-Maker "
+                        f"@ {target:.6f} qty={qty:.6f}"
+                    )
+                    break
+                except Exception as e:
+                    _emsg_g = str(e)
+                    if "-5022" in _emsg_g or "post only" in _emsg_g.lower():
+                        if _gtx_try == 0:
+                            try:
+                                _ob_r = exchange.fetch_order_book(sym, limit=5)
+                                _bb2 = float(_ob_r['bids'][0][0])
+                                _ba2 = float(_ob_r['asks'][0][0])
+                                _gtx_target, _ok2 = _clamp_gtx(_gtx_target, _bb2, _ba2)
+                                if _ok2:
+                                    continue
+                            except Exception:
+                                pass
+                        try:
+                            sig._defer_reason = 'post_only_5022'
+                        except Exception:
+                            pass
+                    log.info(f"[Pending] {sym} GTX-Maker rejected @ {_gtx_target:.6f}: {e}")
+                    return None
+            if not _o_ok:
                 return None
         else:
             _allow_crossed = bool(getattr(CFG, 'LIVE_ALLOW_CROSSED_LIMIT', True))
@@ -16293,7 +16196,20 @@ def place_pending_entry(exchange, sym: str, side: str, qty: float,
         'execution_mode': str(_exec_mode),
         'marketable_px': (float(_marketable_px)
                            if _marketable_px is not None else 0.0),
+        'order_uid': _audit_uid,
+        'opp_id': _audit_opp_id,
     }
+    _lat_ms = round((time.time() - _t_place_start) * 1000.0, 1)
+    _sp_bps = ((_ob_ask - _ob_bid) / ((_ob_ask + _ob_bid) * 0.5) * 1e4
+               if (_ob_bid > 0 and _ob_ask > 0) else None)
+    _audit_emit_order(
+        _audit_uid, _audit_opp_id, sym, 'ENTRY', 'SUBMITTED',
+        exchange_order_id=rec['order_id'], side=side, order_type='limit' if _exec_mode != 'market' else 'market',
+        exec_mode=str(_exec_mode), requested_qty=float(qty), requested_price=float(target),
+        best_bid=(_ob_bid if _ob_bid > 0 else None), best_ask=(_ob_ask if _ob_ask > 0 else None),
+        spread_bps=(round(_sp_bps, 2) if _sp_bps is not None else None),
+        latency_ms=_lat_ms, note=f"lev={leverage}x",
+    )
     _PENDING_ORDERS[sym] = rec
     log.info(f"[Pending] {sig.action} {sym} @ {target:.6f} qty={qty:.6f} "
              f"id={rec['order_id']} (timeout={timeout_s:.0f}s)")
@@ -16533,7 +16449,6 @@ def reconcile_symbol_meta(exchange, symbols: List[str]) -> int:
 
 _LV_LAST_EXIT: Dict[str, float] = {}     # sym -> ts of last exit seen by reconcile / cleanup
 _LV_ASSETS: Dict = {}                    # last built assets (set every cycle by run_live)
-_LV_ASSETS_BY_PHASE: Dict[int, Dict] = {0: {}, 1: {}, 2: {}, 3: {}}
 _LV_STATE: Dict = {'recon_immediate': True}
 
 
@@ -16557,8 +16472,8 @@ def _lv_fetch_positions(exchange, symbols=None):
     # returns {sym: {'qty','entry','side','liq'}} or None when the API call failed
     # (None must never be interpreted as "no positions")
     try:
-        _rate_record(5.0)
-        raw = exchange.fetch_positions(list(symbols)) if symbols else exchange.fetch_positions()
+        raw = (_safe_api_call(exchange, 'fetch_positions', list(symbols), weight=5.0)
+               if symbols else _safe_api_call(exchange, 'fetch_positions', weight=5.0))
     except Exception as e:
         log.debug(f"[LV] fetch_positions failed: {e}")
         return None
@@ -16683,6 +16598,12 @@ def _lv_on_exchange_closed(exchange, sym, pos, rsn_hint="ExchangeClosed") -> Non
     reason = f"{cls} (exchange-protective|{src})"
     log.info(f"[Exit-Cleanup] {sym} closed on exchange px={px:.6f} "
              f"net=${(net or 0.0):+.4f} src={src} reason={cls}")
+    _audit_emit_order(
+        _AUDIT.new_order_uid(sym, 'EXCH_EXIT'), pos.get('opp_id', ''), sym,
+        'EXCHANGE_PROTECTIVE_CLOSED', 'FILLED',
+        filled_qty=float(pos.get('qty') or 0.0), avg_fill_price=float(px),
+        net_pnl=float(net or 0.0), exit_reason=reason, exec_mode=src,
+    )
     try:
         _trade_log_from_live(pos, px, reason, ad=_LV_ASSETS.get(sym), net_pnl=net)
     except Exception as e:
@@ -16792,7 +16713,7 @@ def _lv_adopt(exchange, sym, ex, assets=None, state_hint=None):
         except Exception:
             sl_dist = 0.0
     if sl_dist <= 0 or not np.isfinite(sl_dist):
-        sl_dist = entry * 0.015
+        sl_dist = entry * _dynamic_fallback_sl_frac()
         tp_dist = sl_dist * tp_mult
         src = 'fallback'
     if sl_dist > entry * max_sl_frac:
@@ -17052,7 +16973,11 @@ def _lv_ensure_protection(exchange, sym, pos, now) -> None:
             orders = _lv_open_orders_all(exchange, sym)
             # [CLASSIFIER-FIX] helper-based check (ccxt normalizes type)
             prot_orders = [o for o in orders if _is_protective_order(o)]
-            has_sl = any(not _is_tp_protective(o) for o in prot_orders)
+            if pos.get('_split_prot'):
+                _sl_qty_sum = sum(float(o.get('amount') or 0.0) for o in prot_orders if not _is_tp_protective(o))
+                has_sl = (_sl_qty_sum >= float(pos.get('qty') or 0.0) * 0.90)
+            else:
+                has_sl = any(not _is_tp_protective(o) for o in prot_orders)
             if not has_sl:
                 log.critical(
                     f"[Prot] {sym} STOP order NOT FOUND on exchange "
@@ -17194,7 +17119,19 @@ def _lv_breakeven(exchange, sym, pos, now) -> None:
 def _lv_manage_position(exchange, sym, pos, price, ad, state_file, open_pos_live, last_exit_time) -> str:
     now = time.time()
     try:
-        if now - float(pos.get('_sync_ts', 0.0)) >= float(_lv_cfg('LIVE_POS_SYNC_S', 60.0)):
+        _sync_iv = float(_lv_cfg('LIVE_POS_SYNC_S', 60.0))
+        if pos.get('_broker_partial') and not pos.get('_partial_taken'):
+            _e_px_s = float(pos.get('entry') or 0.0)
+            _sd0_s = float(pos.get('sl_dist_initial') or 0.0)
+            if _e_px_s > 0 and _sd0_s > 0:
+                _pr_s = float(_lv_cfg('PARTIAL_TP_R', 1.5))
+                _p_tgt_s = (_e_px_s + _sd0_s * _pr_s) if pos.get('action') == 'BUY' else (_e_px_s - _sd0_s * _pr_s)
+                if abs(float(price) - _p_tgt_s) / max(_e_px_s, 1e-12) <= 0.006 or (
+                    (pos.get('action') == 'BUY' and float(price) >= _p_tgt_s)
+                    or (pos.get('action') == 'SELL' and float(price) <= _p_tgt_s)
+                ):
+                    _sync_iv = float(_lv_cfg('LIVE_POS_SYNC_NEAR_PARTIAL_S', 5.0))
+        if now - float(pos.get('_sync_ts', 0.0)) >= _sync_iv:
             pos['_sync_ts'] = now
             st = _lv_sync_with_exchange(exchange, sym, pos)
             if st == 'closed':
@@ -17344,7 +17281,6 @@ def _lv_place_pending_entry(*a, **kw):
         try:
             sig = kw.get('sig') if 'sig' in kw else a[4]
             rec['sig_ts'] = int(pd.Timestamp(sig.timestamp).value)
-            rec['phase'] = int(getattr(sig, 'phase', 0) or 0)
             rec['close_idx'] = int(sig.close_idx)
             rec['tunnel_entry_p'] = float(sig.price)
             rec['sig_price'] = float(sig.price)
@@ -17376,9 +17312,7 @@ def _lv_refresh_pending_refs(assets) -> None:
     # tail rolls and "age in bars" never grows. Re-anchor them to the CURRENT AssetData by timestamp.
     from types import SimpleNamespace as _SNS
     for sym, rec in list(_PENDING_ORDERS.items()):
-        _ph_p = int(rec.get('phase', 0) or 0)
-        ad = (_LV_ASSETS_BY_PHASE.get(_ph_p, {}).get(sym)
-              or (assets or {}).get(sym))
+        ad = (assets or {}).get(sym)
         if ad is None:
             continue
         try:
@@ -17438,7 +17372,6 @@ def _lv_promote_pending_to_position(exchange, sym, rec, open_pos_live) -> bool:
         p = open_pos_live[sym]
         if rec.get('close_idx'):
             p['_entry_ci'] = int(rec['close_idx'])
-        p['_phase'] = int(rec.get('phase', 0) or 0)
         _lv_finalize_position(exchange, sym, p, rec.get('ad_ref'))
         # [MFAL] carry the signal-quality vector into the position record
         try:
@@ -17569,13 +17502,28 @@ def _lv_peak_path(mode) -> str:
 def _lv_load_peak(mode) -> float:
     try:
         with open(_lv_peak_path(mode)) as f:
-            return float(json.load(f).get('peak') or 0.0)
+            d = json.load(f)
+        _saved_cap0 = d.get('initial_capital')
+        _cur_cap0 = float(getattr(CFG, 'LIVE_TRADING_CAPITAL', 0.0) or CFG.INITIAL_CAPITAL)
+        if _saved_cap0 is not None and float(_saved_cap0) > 0 and _cur_cap0 > 0:
+            if abs(float(_saved_cap0) - _cur_cap0) / max(_cur_cap0, 1e-9) > 0.25:
+                log.warning(
+                    f"[Peak] Capital changed (${float(_saved_cap0):.2f} -> ${_cur_cap0:.2f}) "
+                    f"— resetting stale peak"
+                )
+                return 0.0
+        return float(d.get('peak') or 0.0)
     except Exception:
         return 0.0
 
 
 def _lv_save_peak(mode, peak) -> None:
-    _lv_save_state(_lv_peak_path(mode), {'peak': float(peak), 'ts': time.time()})
+    _cur_cap0 = float(getattr(CFG, 'LIVE_TRADING_CAPITAL', 0.0) or CFG.INITIAL_CAPITAL)
+    _lv_save_state(_lv_peak_path(mode), {
+        'peak': float(peak),
+        'initial_capital': _cur_cap0,
+        'ts': time.time(),
+    })
 
 
 def _lv_exit_precheck(exchange, sym, pos) -> str:
@@ -17987,7 +17935,7 @@ def _rev_expire(w: Dict, reason: str) -> None:
 def _bar_confirms_bounce(w: Dict, close: float) -> bool:
     action = w["action"]
     target = float(w["target"])
-    mode = str(CFG.REVERSAL_CONFIRM_MODE)
+    mode = str(w.get("confirm_mode") or CFG.REVERSAL_CONFIRM_MODE)
 
     if mode == "close_back":
         return (action == "BUY" and close > target) or \
@@ -18042,7 +17990,11 @@ def _register_reversal_watcher(exchange, sym: str, side: str,
     bw = int(getattr(CFG, "REVERSAL_BOUNCE_SUBBARS", 4))
     lat = int(_revc("REV_ENTRY_LATENCY_SUBBARS", 0))
     start_ts = sig_epoch + main_sec              # first sub-bar of bar N+1
-    expire_ts = start_ts + (tw + bw + lat + 2) * sub_sec
+    _is_exh = bool(getattr(CFG, "EXHAUSTION_ENTRY_ENABLED", False))
+    if _is_exh:
+        expire_ts = start_ts + float(getattr(CFG, "EXHAUSTION_MAX_HOURS", 8.0)) * 3600.0
+    else:
+        expire_ts = start_ts + (tw + bw + lat + 2) * sub_sec
 
     _REV_LEDGER[key] = _t_rev.time()
     _rev_ledger_save()
@@ -18090,6 +18042,11 @@ def _register_reversal_watcher(exchange, sym: str, side: str,
     elif sig.action == "SELL" and current_px >= _bt_target:
         already_touched = True
         
+    if _is_exh:
+        if (sig.action == "BUY" and current_px <= float(sig.sl)) or (
+                sig.action == "SELL" and current_px >= float(sig.sl)):
+            log.info(f"[LiveExh] {sym} already pierced SL {sig.sl:.6f} (curr={current_px:.6f}) — skip")
+            return False
     initial_status = "WAITING_BOUNCE" if already_touched else "WAITING_TOUCH"
     initial_touch_k = 0 if already_touched else -1
 
@@ -18132,6 +18089,9 @@ def _register_reversal_watcher(exchange, sym: str, side: str,
         "attempt": 0, "rejects": 0, "err": 0,
         "cid": None, "order_id": None, "cid_sent": False,
         "order_px": 0.0, "cancel_req": False,
+        "is_exhaustion": _is_exh,
+        "entry_ref_price": float(getattr(sig, "entry_ref_price", 0.0) or _bt_target),
+        "confirm_mode": str(getattr(CFG, "EXHAUSTION_CONFIRM_MODE", "close_back") if _is_exh else CFG.REVERSAL_CONFIRM_MODE),
     }
     _REVERSAL_WATCHERS[sym] = w
     log.info(f"[LiveRev] {sig.action} {sym} registered — "
@@ -18169,11 +18129,27 @@ def _rev_scan(exchange, sym: str, w: Dict, sub_tf: str, sub_sec: int,
             continue
         st = w["status"]
         if st == "WAITING_TOUCH":
-            if k >= tw:
+            _is_exh_w = bool(w.get("is_exhaustion", False))
+            if (not _is_exh_w) and k >= tw:
                 _rev_expire(w, "touch_window")
                 w["last_scan_ts"] = ts
                 break
             if np.isfinite(h) and np.isfinite(l):
+                if _is_exh_w:
+                    _ref_p = float(w.get("entry_ref_price") or target)
+                    _tp_d = float(w.get("orig_tp_dist") or 0.0)
+                    _miss_thr = float(getattr(CFG, "EXHAUSTION_MISS_TP_FRAC", 0.45)) * _tp_d
+                    _sl_lvl = float(w.get("sig_sl") or 0.0)
+                    if _tp_d > 0 and ((action == "BUY" and h >= _ref_p + _miss_thr)
+                                      or (action == "SELL" and l <= _ref_p - _miss_thr)):
+                        _rev_expire(w, "missed_train")
+                        w["last_scan_ts"] = ts
+                        break
+                    if _sl_lvl > 0 and ((action == "BUY" and l <= _sl_lvl)
+                                        or (action == "SELL" and h >= _sl_lvl)):
+                        _rev_expire(w, "sl_breached_on_touch")
+                        w["last_scan_ts"] = ts
+                        break
                 if ((action == "BUY" and l <= target)
                         or (action == "SELL" and h >= target)):
                     w["status"] = "WAITING_BOUNCE"
@@ -18196,6 +18172,13 @@ def _rev_scan(exchange, sym: str, w: Dict, sub_tf: str, sub_sec: int,
 #                w["last_scan_ts"] = ts
 #                break
             
+            if w.get("is_exhaustion"):
+                _sl_b = float(w.get("sig_sl") or 0.0)
+                if _sl_b > 0 and ((action == "BUY" and np.isfinite(l) and l <= _sl_b)
+                                  or (action == "SELL" and np.isfinite(h) and h >= _sl_b)):
+                    _rev_expire(w, "sl_breached_before_bounce")
+                    w["last_scan_ts"] = ts
+                    break
             # 2. مؤقت الزمن (Backstop)
             if k > int(w["touch_k"]) + bw:
                 _rev_expire(w, "bounce_timeout")
@@ -18263,7 +18246,7 @@ def _rev_handle_ready(exchange, sym: str, w: Dict, open_pos_live: Dict,
     w["fill_deadline"] = now + float(_revc("REV_FILL_MAX_WAIT_S", 90.0))
     w["last_reprice"] = 0.0
     # ══ [SUB-BAR ENTRY] اختيار نمط التنفيذ ══
-    _subbar_mode = bool(getattr(CFG, 'REV_SUBBAR_ENTRY_ENABLED', True))
+    _subbar_mode = bool(getattr(CFG, 'REV_SUBBAR_ENTRY_ENABLED', True)) and (not w.get("is_exhaustion", False))
     _confirm_px = w.get("confirm_close_px")
     if _subbar_mode and _confirm_px:
         w["entry_mode"] = "subbar_close"
@@ -18459,7 +18442,10 @@ def _rev_advance_filling(exchange, sym: str, w: Dict, open_pos_live: Dict,
     # ════════════════════════════════════════════════════════════════
     # [SMART EXECUTION v2] Marketable Limit (الأصلي — fallback)
     # ════════════════════════════════════════════════════════════════
-    orig_sl_dist = float(w.get("orig_sl_dist", ref_px * 0.015))
+    _fb_sl_r = ref_px * _dynamic_fallback_sl_frac(w.get("sigma_bar"))
+    orig_sl_dist = float(w.get("orig_sl_dist") or _fb_sl_r)
+    if orig_sl_dist <= 1e-12:
+        orig_sl_dist = _fb_sl_r
     max_slip_allowed = orig_sl_dist * 0.15 
     
     if action == "BUY":
@@ -18467,6 +18453,22 @@ def _rev_advance_filling(exchange, sym: str, w: Dict, open_pos_live: Dict,
     else:
         marketable_px = px - max_slip_allowed
         
+    if w.get("is_exhaustion"):
+        _sl_f = float(w.get("sig_sl") or 0.0)
+        if _sl_f > 0 and ((action == "BUY" and px <= _sl_f) or (action == "SELL" and px >= _sl_f)):
+            _rev_clear_order(w)
+            _rev_expire(w, "sl_breached_at_fill")
+            save_reversal_watchers()
+            return
+        _buf_bps = float(getattr(CFG, "ENTRY_MARKETABLE_BUFFER_BPS", 150.0))
+        try:
+            _ob_m = _rev_api(exchange.fetch_order_book, sym, 5, weight=2.0)
+            _bb_m = float((_ob_m.get("bids") or [[px]])[0][0])
+            _ba_m = float((_ob_m.get("asks") or [[px]])[0][0])
+            marketable_px = (_ba_m * (1.0 + _buf_bps * 1e-4)) if action == "BUY" else (_bb_m * (1.0 - _buf_bps * 1e-4))
+        except Exception:
+            marketable_px = (px * (1.0 + _buf_bps * 1e-4)) if action == "BUY" else (px * (1.0 - _buf_bps * 1e-4))
+
     marketable_px = _rev_snap_price(exchange, sym, marketable_px, side)
     
     w["order_px"] = marketable_px
@@ -18553,7 +18555,7 @@ def _rev_finalize(exchange, sym: str, w: Dict, open_pos_live: Dict, assets,
     orig_sl_dist = float(w["orig_sl_dist"])
     orig_tp_dist = float(w["orig_tp_dist"])
     if orig_sl_dist <= 1e-12:
-        orig_sl_dist = entry_px * 0.015
+        orig_sl_dist = entry_px * _dynamic_fallback_sl_frac(w.get("sigma_bar"))
         orig_tp_dist = orig_sl_dist * float(getattr(CFG, "TP_MULT", 2.0))
     _max_sl_frac = float(getattr(CFG, 'MAX_SL_FRAC', 0.015)) * float(getattr(CFG, "SL_WIDEN_MULT", 1.0))
     if orig_sl_dist > entry_px * _max_sl_frac:
@@ -18726,7 +18728,8 @@ def _rev_startup_recover(exchange, open_pos_live: Dict) -> None:
 def monitor_reversal_watchers(exchange, open_pos_live: Dict,
                                 assets: Optional[Dict] = None,
                                 cap_now=None, corr_cache=None) -> None:
-    if not getattr(CFG, "REVERSAL_CONFIRM_ENABLED", False):
+    if not (getattr(CFG, "REVERSAL_CONFIRM_ENABLED", False)
+            or getattr(CFG, "EXHAUSTION_ENTRY_ENABLED", False)):
         return
     if not _REVERSAL_WATCHERS:
         return
@@ -19068,13 +19071,10 @@ def _live_fetch_candles(exchange, sym: str, tf: str, df, tf_sec: int):
                 since = int(last_ts * 1000)
     except Exception:
         limit, since = 3, None
-    try:
-        _rate_record(1.0 if limit < 100 else (2.0 if limit < 500 else 5.0))
-    except Exception:
-        pass
+    _w_oh = 1.0 if limit < 100 else (2.0 if limit < 500 else 5.0)
     if since is None:
-        return exchange.fetch_ohlcv(sym, tf, limit=limit)
-    return exchange.fetch_ohlcv(sym, tf, since, limit)
+        return _safe_api_call(exchange, 'fetch_ohlcv', sym, tf, limit=limit, weight=_w_oh)
+    return _safe_api_call(exchange, 'fetch_ohlcv', sym, tf, since, limit, weight=_w_oh)
 
 
 def _find_first_gap(df, tf_sec: int, lookback: int):
@@ -19115,9 +19115,7 @@ def _live_heal_gaps(exchange, sym: str, tf: str, df, tf_sec: int):
         dn["ts"] = pd.to_datetime(dn["ts"], unit="ms", utc=True)
         dn = dn.set_index("ts").astype(float)
         before = len(df)
-        _keep_base_g = int(_cfg2("LIVE_TAIL_BARS", 8000))
-        _days_g = int(_cfg2("LIVE_HISTORY_DAYS", 365))
-        keep = max(_keep_base_g * 4, _days_g * 24 + 48) if (getattr(CFG, 'STRIDED_4H_ENABLED', True) and CFG.timeframe == "4h") else _keep_base_g
+        keep = int(_cfg2("LIVE_TAIL_BARS", 8000))
         m = pd.concat([df, dn])
         m = m[~m.index.duplicated(keep="last")].sort_index().tail(keep)
         log.warning(f"[GapHeal] {sym}: gap after "
@@ -19195,7 +19193,8 @@ def _live_keepalive(exchange, open_pos_live, assets, cap_live,
         return
     _KEEPALIVE_LAST["t"] = now
     try:
-        if getattr(CFG, "REVERSAL_CONFIRM_ENABLED", False):
+        if (getattr(CFG, "REVERSAL_CONFIRM_ENABLED", False)
+                or getattr(CFG, "EXHAUSTION_ENTRY_ENABLED", False)):
             monitor_reversal_watchers(exchange, open_pos_live, assets=assets,
                                       cap_now=cap_live, corr_cache=corr_cache)
     except Exception as e:
@@ -19229,8 +19228,7 @@ class _UniverseRefresher:
             return False
         held = list(open_pos_live.keys())
         days = int(_cfg2("LIVE_HISTORY_DAYS", 365))
-        _is_strided_u = bool(getattr(cfg, 'STRIDED_4H_ENABLED', True) and cfg.timeframe == "4h")
-        tf = "1h" if _is_strided_u else cfg.timeframe
+        tf = cfg.timeframe
         self.res, self.err = None, None
 
         def _job():
@@ -19261,9 +19259,7 @@ class _UniverseRefresher:
             log.warning(f"[Universe] refresh failed ({err}); retry later")
             return None
         syms, data = res
-        _keep_base = int(_cfg2("LIVE_TAIL_BARS", 8000))
-        _days_u = int(_cfg2("LIVE_HISTORY_DAYS", 365))
-        keep = max(_keep_base * 4, _days_u * 24 + 48) if (getattr(CFG, 'STRIDED_4H_ENABLED', True) and CFG.timeframe == "4h") else _keep_base
+        keep = int(_cfg2("LIVE_TAIL_BARS", 8000))
         merged: Dict = {}
         for s, df in data.items():
             if df is None or not len(df):
@@ -19322,7 +19318,10 @@ def _rev_marketable_px(exchange, sym: str, w: Dict, action: str, side: str,
     of the original SL distance) - the reprice check must compare THIS value,
     not the raw best bid/ask (it used to cancel/replace a resting order every
     reprice tick)."""
-    sl_d = float(w.get("orig_sl_dist", ref_px * 0.015))
+    _fb_sl_m = ref_px * _dynamic_fallback_sl_frac(w.get("sigma_bar"))
+    sl_d = float(w.get("orig_sl_dist") or _fb_sl_m)
+    if sl_d <= 1e-12:
+        sl_d = _fb_sl_m
     m = (px + sl_d * 0.15) if action == "BUY" else (px - sl_d * 0.15)
     return _rev_snap_price(exchange, sym, m, side)
 
@@ -19518,9 +19517,9 @@ def _lad_sl_tp(w: Dict, entry_px: float):
     osd = float(w["orig_sl_dist"])
     otd = float(w["orig_tp_dist"])
     if osd <= 1e-12:
-        osd = entry_px * 0.015
+        osd = entry_px * _dynamic_fallback_sl_frac(w.get("sigma_bar"))
         otd = osd * float(getattr(CFG, "TP_MULT", 2.0))
-    mx = 0.015 * float(getattr(CFG, "SL_WIDEN_MULT", 1.0))
+    mx = float(getattr(CFG, "MAX_SL_FRAC", 0.015)) * float(getattr(CFG, "SL_WIDEN_MULT", 1.0))
     if osd > entry_px * mx:
         rr = otd / max(osd, 1e-12)
         osd = entry_px * mx
@@ -20211,6 +20210,1771 @@ _atexit4.register(_roe_bt_report)
 # ═══════════════════════════════════════════════════════════════
 
 
+# ════════════════════════════════════════════════════════════════
+# § 18.980  PHASE-3: QUANTUM ORDER SLICER & CLOSED-LOOP EXIT ENGINE
+# ════════════════════════════════════════════════════════════════
+
+_SYMBOL_CAPS_CACHE: Dict[str, Dict] = {}
+_SYMBOL_TIERS_FULL: Dict[str, List[Dict]] = {}
+_ORDER_RATE_LOCK = _th2.Lock()
+_ORDER_RATE_TIMESTAMPS: List[float] = []
+_DEFERRED_SIGNALS: Dict[str, Dict] = {}
+
+
+def _slicer_throttle_order_rate() -> None:
+    """Global account-level 10s order-rate limiter (prevents Binance -1015)."""
+    max_10s = int(getattr(CFG, 'SLICER_ORDER_RATE_MAX_PER_10S', 80))
+    if max_10s <= 0:
+        return
+    while True:
+        sleep_s = 0.0
+        with _ORDER_RATE_LOCK:
+            now = time.time()
+            cutoff = now - 10.0
+            while _ORDER_RATE_TIMESTAMPS and _ORDER_RATE_TIMESTAMPS[0] < cutoff:
+                _ORDER_RATE_TIMESTAMPS.pop(0)
+            if len(_ORDER_RATE_TIMESTAMPS) < max_10s:
+                _ORDER_RATE_TIMESTAMPS.append(now)
+                return
+            sleep_s = max(0.02, _ORDER_RATE_TIMESTAMPS[0] + 10.02 - now)
+        time.sleep(min(sleep_s, 1.0))
+
+
+def _adaptive_slice_pacing(ob: Optional[Dict], side: str, chunk_qty: float,
+                           base_pacing_s: float) -> float:
+    """Scales inter-slice wait time by top-5 book liquidity ratio."""
+    if not getattr(CFG, 'SLICER_ADAPTIVE_PACING', True) or ob is None:
+        return base_pacing_s
+    try:
+        levels = (ob.get('asks') if side == 'buy' else ob.get('bids')) or []
+        top5_q = sum(float(x[1]) for x in levels[:5])
+        ratio = top5_q / max(float(chunk_qty), 1e-12)
+        min_p = max(0.01, float(getattr(CFG, 'SLICER_MIN_PACING_MS', 20)) / 1000.0)
+        if ratio >= 5.0:
+            return min_p
+        if ratio >= 2.0:
+            return max(min_p, base_pacing_s * 0.5)
+    except Exception:
+        pass
+    return base_pacing_s
+
+
+def _compute_dynamic_clamp_bps(ad, sig) -> float:
+    """σ-scaled Maker clamp tolerance (floor=LIVE_MAKER_CLAMP_MAX_BPS)."""
+    floor_bps = float(getattr(CFG, 'LIVE_MAKER_CLAMP_MAX_BPS', 15.0))
+    cap_bps = max(floor_bps, float(getattr(CFG, 'LIVE_MAKER_CLAMP_MAX_CAP_BPS', 60.0)))
+    sigma_bar = 0.01
+    try:
+        if ad is not None and sig is not None:
+            fi = int(getattr(sig, 'feat_idx', -1))
+            if 0 <= fi < len(ad.E_therm):
+                _s = float(ad.E_therm[fi])
+                if np.isfinite(_s) and _s > 1e-6:
+                    sigma_bar = _s
+    except Exception:
+        pass
+    mult = float(getattr(CFG, 'LIVE_MAKER_CLAMP_SIGMA_MULT', 0.25))
+    dyn_bps = sigma_bar * 1e4 * mult
+    return float(np.clip(dyn_bps, floor_bps, cap_bps))
+
+
+def _get_symbol_order_caps(exchange, sym: str, price: float,
+                           is_market_like: bool = True) -> Dict:
+    """
+    Reads real Binance LOT_SIZE / MARKET_LOT_SIZE / cost limits.
+    Returns {'max_qty', 'min_qty', 'min_notional'}.
+    """
+    eff_min, amt_min = _get_symbol_min_limits(exchange, sym, price)
+    max_qty_lim = 1e12
+    max_qty_mkt = 1e12
+
+    caps = _SYMBOL_CAPS_CACHE.get(sym)
+    if caps is None and exchange is not None:
+        try:
+            mkt = exchange.market(sym)
+            lims = mkt.get('limits') or {}
+            qmax = (lims.get('amount') or {}).get('max')
+            if qmax is not None and float(qmax) > 0:
+                max_qty_lim = float(qmax)
+            info = mkt.get('info') or {}
+            for flt in (info.get('filters') or []):
+                if not isinstance(flt, dict):
+                    continue
+                ft = flt.get('filterType')
+                if ft == 'LOT_SIZE' and flt.get('maxQty'):
+                    v = float(flt['maxQty'])
+                    if v > 0:
+                        max_qty_lim = min(max_qty_lim, v)
+                elif ft == 'MARKET_LOT_SIZE' and flt.get('maxQty'):
+                    v = float(flt['maxQty'])
+                    if v > 0:
+                        max_qty_mkt = min(max_qty_mkt, v)
+            caps = {'max_lim': max_qty_lim, 'max_mkt': max_qty_mkt}
+            _SYMBOL_CAPS_CACHE[sym] = caps
+        except Exception:
+            caps = {'max_lim': 1e12, 'max_mkt': 1e12}
+    elif caps is not None:
+        max_qty_lim = caps['max_lim']
+        max_qty_mkt = caps['max_mkt']
+
+    raw_max = min(max_qty_lim, max_qty_mkt) if is_market_like else max_qty_lim
+    safe_max = raw_max * 0.90 if raw_max < 1e11 else 1e12
+    return {
+        'max_qty': float(safe_max),
+        'min_qty': float(amt_min),
+        'min_notional': float(eff_min),
+    }
+
+
+def _get_tiered_mmr_for_notional(exchange, sym: str,
+                                 target_notional: float) -> Tuple[float, Optional[int]]:
+    """
+    Looks up the true maintenanceMarginRate and maxLeverage for the exact
+    Binance leverage bracket matching `target_notional`.
+    """
+    fb_mmr = _get_mmr_for_symbol(exchange, sym) if exchange else float(getattr(CFG, 'LIQ_FALLBACK_MMR', 0.02))
+    tiers = _SYMBOL_TIERS_FULL.get(sym)
+    if tiers is None and exchange is not None:
+        try:
+            raw = _safe_api_call(exchange, 'fetch_leverage_tiers', [sym], weight=2.0, retries=1)
+            entry = _extract_tier_entry(raw, sym)
+            tlist = (entry or {}).get('tiers') or []
+            parsed = []
+            for t in tlist:
+                try:
+                    parsed.append({
+                        'min': float(t.get('minNotional') or 0.0),
+                        'max': float(t.get('maxNotional') or 1e18),
+                        'mmr': float(t.get('maintenanceMarginRate') or fb_mmr),
+                        'max_lev': int(t.get('maxLeverage') or CFG.LEVERAGE_MAX),
+                    })
+                except Exception:
+                    continue
+            if parsed:
+                parsed.sort(key=lambda x: x['min'])
+                _SYMBOL_TIERS_FULL[sym] = parsed
+                tiers = parsed
+        except Exception:
+            tiers = None
+
+    if not tiers:
+        return fb_mmr, None
+
+    nt = max(float(target_notional or 0.0), 0.0)
+    chosen = tiers[0]
+    for br in tiers:
+        if br['min'] <= nt <= br['max']:
+            chosen = br
+            break
+        if nt > br['max']:
+            chosen = br
+    return float(chosen['mmr']), int(chosen['max_lev'])
+
+
+def _plan_order_chunks(exchange, sym: str, total_qty: float, price: float,
+                       is_market_like: bool = True, ob: Optional[Dict] = None,
+                       side: str = 'buy') -> List[float]:
+    """
+    Splits `total_qty` into valid precision-snapped chunks respecting:
+      1) exchange LOT_SIZE / MARKET_LOT_SIZE maxQty
+      2) top-5 order book liquidity cap (when ob is provided)
+      3) SLICER_MAX_CHUNK_USD cap
+      4) Anti-dust merging (no chunk below exchange min_notional)
+    """
+    if total_qty <= 0 or price <= 0:
+        return []
+    q_tot = _snap_qty(exchange, sym, float(total_qty))
+    if q_tot <= 0:
+        return []
+    if not getattr(CFG, 'SLICER_ENABLED', True):
+        return [q_tot]
+
+    caps = _get_symbol_order_caps(exchange, sym, price, is_market_like=is_market_like)
+    exch_max = caps['max_qty']
+    min_not = caps['min_notional']
+    min_qty_by_not = min_not / max(price, 1e-12)
+
+    # Book liquidity cap
+    book_cap_qty = 1e12
+    if ob is not None:
+        try:
+            levels = (ob.get('asks') if side == 'buy' else ob.get('bids')) or []
+            top5_q = sum(float(x[1]) for x in levels[:5])
+            if top5_q > 0:
+                frac = float(getattr(CFG, 'SLICER_BOOK_DEPTH_FRAC', 0.40))
+                min_bk_q = float(getattr(CFG, 'SLICER_MIN_BOOK_CHUNK_USD', 250.0)) / price
+                book_cap_qty = max(top5_q * frac, min_bk_q)
+        except Exception:
+            pass
+
+    usd_cap_qty = float(getattr(CFG, 'SLICER_MAX_CHUNK_USD', 25000.0)) / price
+    chunk_cap = min(exch_max, book_cap_qty, usd_cap_qty)
+    chunk_cap = max(chunk_cap, min_qty_by_not * 1.05)
+    # Never exceed exchange hard max
+    if exch_max < 1e11:
+        chunk_cap = min(chunk_cap, exch_max)
+
+    if q_tot <= chunk_cap * 1.02:
+        return [q_tot]
+
+    n_chunks = max(2, int(np.ceil(q_tot / max(chunk_cap, 1e-12))))
+    # Ensure each balanced slice is above min_notional
+    while n_chunks > 1 and (q_tot / n_chunks) < min_qty_by_not * 1.05:
+        n_chunks -= 1
+    if n_chunks <= 1:
+        return [q_tot]
+
+    raw_each = q_tot / n_chunks
+    q_each = _snap_qty(exchange, sym, raw_each)
+    if q_each <= 0:
+        return [q_tot]
+
+    chunks = [q_each] * (n_chunks - 1)
+    rem = _snap_qty(exchange, sym, max(0.0, q_tot - sum(chunks)))
+    if rem > 0:
+        if rem * price < min_not and len(chunks) > 0 and (chunks[-1] + rem) <= exch_max:
+            chunks[-1] = _snap_qty(exchange, sym, chunks[-1] + rem)
+        elif rem * price >= min_not:
+            chunks.append(rem)
+    return [c for c in chunks if c > 0]
+
+
+def _place_split_protective_orders(exchange, sym: str, pos: Dict) -> bool:
+    """
+    Places protective SL, Partial-TP, and Full-TP orders, splitting across
+    multiple reduceOnly orders whenever total qty exceeds exchange maxQty.
+    """
+    try:
+        action = pos.get('action')
+        sl = float(pos.get('sl') or 0)
+        tp = float(pos.get('tp1') or 0)
+        qty = _snap_qty(exchange, sym, float(pos.get('qty') or 0))
+        if action not in ('BUY', 'SELL') or sl <= 0 or tp <= 0 or qty <= 0:
+            return False
+
+        close_side = 'sell' if action == 'BUY' else 'buy'
+        wt = str(getattr(CFG, 'PROTECTIVE_WORKING_TYPE', 'MARK_PRICE'))
+        _cancel_all_protective_orders(exchange, sym)
+        time.sleep(0.25)
+
+        def _snap_p(px_v):
+            try:
+                return float(exchange.price_to_precision(sym, float(px_v)))
+            except Exception:
+                return float(px_v)
+
+        sl = _snap_p(sl)
+        tp = _snap_p(tp)
+
+        # 1. Split SL orders
+        _use_sl_limit = bool(getattr(CFG, 'PROTECTIVE_SL_USE_LIMIT', True))
+        _sl_buf_base = float(getattr(CFG, 'PROTECTIVE_SL_LIMIT_BUFFER_FRAC', 0.002))
+        _sb_pos = float(pos.get('_sigma_bar') or 0.0)
+        _sl_buf_cap = max(_dynamic_fallback_sl_frac(_sb_pos if _sb_pos > 0 else None), 1.5 * _sb_pos)
+        _sl_buf_cap = min(0.05, max(0.015, _sl_buf_cap))
+        _sl_buf = min(_sl_buf_cap, max(_sl_buf_base, 0.5 * _sb_pos)) if _sb_pos > 0 else _sl_buf_base
+        sl_chunks = _plan_order_chunks(exchange, sym, qty, sl, is_market_like=(not _use_sl_limit), side=close_side) or [qty]
+
+        _partial_pct = float(getattr(CFG, 'PARTIAL_TP_PCT', 0.0))
+        _partial_enabled = (
+            bool(getattr(CFG, 'PARTIAL_TP_ENABLED', False))
+            and 0.0 < _partial_pct < 1.0
+            and not pos.get('_partial_taken', False)
+        )
+        _sl_d0 = float(pos.get('sl_dist_initial') or 0.0)
+        _entry_p = float(pos.get('entry') or 0.0)
+        _p_price = 0.0
+        if _partial_enabled and _sl_d0 > 0 and _entry_p > 0:
+            _pr = float(getattr(CFG, 'PARTIAL_TP_R', 1.5))
+            _p_price = _snap_p(_entry_p + _sl_d0 * _pr if action == 'BUY' else _entry_p - _sl_d0 * _pr)
+            if (action == 'BUY' and _p_price >= tp) or (action == 'SELL' and _p_price <= tp) or _p_price <= 0:
+                _partial_enabled = False
+
+        _p_qty = _snap_qty(exchange, sym, qty * _partial_pct) if _partial_enabled else 0.0
+        _f_qty = _snap_qty(exchange, sym, max(0.0, qty - _p_qty)) if _partial_enabled else qty
+        if _partial_enabled and (_p_qty <= 0 or _f_qty <= 0):
+            _partial_enabled = False
+            _p_qty, _f_qty = 0.0, qty
+
+        ptp_chunks = _plan_order_chunks(exchange, sym, _p_qty, _p_price, is_market_like=True, side=close_side) if (_partial_enabled and _p_qty > 0) else []
+        ftp_chunks = _plan_order_chunks(exchange, sym, _f_qty, tp, is_market_like=True, side=close_side)
+
+        _tick_s = _get_tick_size(exchange, sym) or (sl * 1e-5)
+        prot_tasks = []
+        for _i, _cq in enumerate(sl_chunks):
+            _trig_s = _snap_p(sl - _i * _tick_s) if close_side == 'sell' else _snap_p(sl + _i * _tick_s)
+            prot_tasks.append(('SL', _i, _cq, _trig_s))
+        for _i, _cq in enumerate(ptp_chunks):
+            prot_tasks.append(('PTP', _i, _cq, _p_price))
+        for _i, _cq in enumerate(ftp_chunks):
+            prot_tasks.append(('FTP', _i, _cq, tp))
+
+        def _submit_prot_slice(task):
+            _kind, _idx, _cq, _trig = task
+            if _kind == 'SL':
+                if _use_sl_limit:
+                    _lim_p = _snap_p(_trig * (1.0 - _sl_buf) if close_side == 'sell' else _trig * (1.0 + _sl_buf))
+                    try:
+                        _slicer_throttle_order_rate()
+                        _safe_api_call(
+                            exchange, 'create_order', sym, 'STOP', close_side, _cq, _lim_p,
+                            allow_retry=False, weight=1.0,
+                            params={'stopPrice': _trig, 'reduceOnly': True, 'workingType': wt, 'timeInForce': 'GTC'},
+                        )
+                        return ('SL', _cq)
+                    except Exception:
+                        pass
+                try:
+                    _slicer_throttle_order_rate()
+                    _safe_api_call(
+                        exchange, 'create_order', sym, 'STOP_MARKET', close_side, _cq, None,
+                        allow_retry=False, weight=1.0,
+                        params={'stopPrice': _trig, 'reduceOnly': True, 'workingType': wt},
+                    )
+                    return ('SL', _cq)
+                except Exception as _e:
+                    log.warning(f"[SplitProt] {sym} SL slice #{_idx} failed: {_e}")
+                    return ('SL', 0.0)
+            else:
+                try:
+                    _slicer_throttle_order_rate()
+                    _safe_api_call(
+                        exchange, 'create_order', sym, 'TAKE_PROFIT_MARKET', close_side, _cq, None,
+                        allow_retry=False, weight=1.0,
+                        params={'stopPrice': _trig, 'reduceOnly': True, 'workingType': wt},
+                    )
+                    return (_kind, _cq)
+                except Exception as _e:
+                    log.debug(f"[SplitProt] {sym} {_kind} slice #{_idx} failed: {_e}")
+                    return (_kind, 0.0)
+
+        sl_ok_qty = 0.0
+        ptp_ok_qty = 0.0
+        ftp_ok_qty = 0.0
+        with ThreadPoolExecutor(max_workers=min(max(1, len(prot_tasks)), 8)) as _sp_ex:
+            for _rk, _rq in _sp_ex.map(_submit_prot_slice, prot_tasks):
+                if _rk == 'SL':
+                    sl_ok_qty += _rq
+                elif _rk == 'PTP':
+                    ptp_ok_qty += _rq
+                else:
+                    ftp_ok_qty += _rq
+        pos['_broker_partial'] = bool(_partial_enabled and ptp_ok_qty > 0)
+        tp_ok_qty = ptp_ok_qty + ftp_ok_qty
+
+        pos['_split_prot'] = True
+        _ok = (sl_ok_qty >= qty * 0.90) and (tp_ok_qty >= qty * 0.90)
+        log.info(
+            f"[SplitProt] {sym} placed SL({len(sl_chunks)} slices, qty={sl_ok_qty}/{qty}) "
+            f"& TP(qty={tp_ok_qty}/{qty}) -> ok={_ok}"
+        )
+        _audit_emit_order(
+            f"{pos.get('order_uid', sym)}_SPLIT_PROT", pos.get('opp_id', ''), sym,
+            'PROTECTIVE_SL', ('OPEN' if _ok else 'PARTIAL'),
+            side=close_side, requested_qty=qty, filled_qty=sl_ok_qty,
+            stop_price=sl, note=f"slices={len(sl_chunks)}",
+        )
+        return _ok
+    except Exception as e:
+        log.warning(f"[SplitProt] {sym} failed: {e}")
+        return False
+
+
+def _execute_sliced_marketable_entry(exchange, sym: str, side: str, total_qty: float,
+                                     chunks: List[float], sig, ad, leverage: int,
+                                     timeout_s: float, audit_uid: str, audit_opp_id: str,
+                                     t_start: float) -> Optional[Dict]:
+    """
+    Micro-burst Marketable entry for large orders:
+      - Paces slices every SLICER_PACING_MS (80ms) to allow top-of-book refill
+      - Checks max-chase guard against initial mid
+      - Immediately places interim protective SL if filled > 0
+      - Returns a closed pending record so monitor_pending_orders promotes VWAP cleanly
+    """
+    pacing_s = max(0.02, float(getattr(CFG, 'SLICER_PACING_MS', 80)) / 1000.0)
+    buf_bps = float(getattr(CFG, 'ENTRY_MARKETABLE_BUFFER_BPS', 150.0))
+    max_chase_bps = float(getattr(CFG, 'SLICER_ENTRY_MAX_CHASE_BPS', 80.0))
+
+    init_mid = 0.0
+    total_filled = 0.0
+    total_cost = 0.0
+    last_oid = ""
+    last_bid = 0.0
+    last_ask = 0.0
+
+    log.info(
+        f"⚡ [Slicer-Mkt-Entry] {sig.action} {sym} splitting {total_qty:.6f} "
+        f"into {len(chunks)} chunks ({[round(c, 6) for c in chunks[:5]]}...)"
+    )
+
+    for idx, cq in enumerate(chunks):
+        try:
+            ob = _safe_api_call(exchange, 'fetch_order_book', sym, limit=5, weight=2.0, retries=1)
+            bb = float(ob['bids'][0][0])
+            ba = float(ob['asks'][0][0])
+            last_bid, last_ask = bb, ba
+            mid = 0.5 * (bb + ba)
+            if init_mid <= 0.0:
+                init_mid = mid
+            # Max-chase check on slices after first
+            if idx > 0 and init_mid > 0:
+                drift = ((mid - init_mid) / init_mid * 1e4) if side == 'buy' else ((init_mid - mid) / init_mid * 1e4)
+                if drift > max_chase_bps:
+                    log.warning(
+                        f"[Slicer-Mkt-Entry] {sym} slice #{idx+1} aborted: "
+                        f"chased +{drift:.1f}bps > {max_chase_bps:.1f}bps"
+                    )
+                    break
+
+            px_lim = (ba * (1.0 + buf_bps * 1e-4)) if side == 'buy' else (bb * (1.0 - buf_bps * 1e-4))
+            try:
+                px_lim = float(exchange.price_to_precision(sym, px_lim))
+            except Exception:
+                pass
+
+            _slicer_throttle_order_rate()
+            o = _safe_api_call(
+                exchange, 'create_order', sym, 'limit', side, cq, px_lim,
+                allow_retry=False, weight=1.0, params={'timeInForce': 'IOC'},
+            )
+            oid = str(o.get('id') or '')
+            last_oid = oid
+            fq = float(o.get('filled') or 0.0)
+            fp = float(o.get('average') or o.get('price') or (ba if side == 'buy' else bb))
+            if fq <= 0.0 and oid:
+                v = verify_fill(exchange, oid, sym, timeout_s=1.0)
+                if v and v.get('filled'):
+                    fq = float(v.get('qty') or 0.0)
+                    fp = float(v.get('avg_price') or fp)
+
+            if fq > 0.0:
+                total_filled += fq
+                total_cost += fq * fp
+                _audit_emit_order(
+                    f"{audit_uid}_C{idx}", audit_opp_id, sym, 'ENTRY', 'FILLED',
+                    exchange_order_id=oid, side=side, order_type='limit_ioc',
+                    exec_mode='sliced_marketable', requested_qty=cq, requested_price=px_lim,
+                    filled_qty=fq, avg_fill_price=fp,
+                    note=f"chunk {idx+1}/{len(chunks)}",
+                )
+            else:
+                _audit_emit_order(
+                    f"{audit_uid}_C{idx}", audit_opp_id, sym, 'ENTRY', 'EXPIRED',
+                    exchange_order_id=oid, side=side, order_type='limit_ioc',
+                    exec_mode='sliced_marketable', requested_qty=cq, requested_price=px_lim,
+                    note=f"chunk {idx+1}/{len(chunks)} ioc_no_fill",
+                )
+        except Exception as e:
+            log.warning(f"[Slicer-Mkt-Entry] {sym} chunk #{idx+1} failed: {e}")
+            _audit_emit_order(
+                f"{audit_uid}_C{idx}", audit_opp_id, sym, 'ENTRY', 'REJECTED',
+                side=side, exec_mode='sliced_marketable', requested_qty=cq, error=str(e)[:120],
+            )
+            if idx == 0:
+                return None
+            break
+
+        if idx < len(chunks) - 1:
+            time.sleep(_adaptive_slice_pacing(ob, side, cq, pacing_s))
+
+    if total_filled <= 0.0:
+        return None
+
+    vwap = total_cost / total_filled
+    orig_sl_dist = float(abs(sig.price - sig.sl))
+    orig_tp_dist = float(abs(sig.tp1 - sig.price))
+
+    # Immediate interim protection on exchange before returning to main loop
+    try:
+        _interim_sl = (vwap - orig_sl_dist) if sig.action == 'BUY' else (vwap + orig_sl_dist)
+        _interim_tp = (vwap + orig_tp_dist) if sig.action == 'BUY' else (vwap - orig_tp_dist)
+        _interim_pos = {
+            'action': sig.action, 'entry': vwap, 'qty': total_filled,
+            'sl': _interim_sl, 'tp1': _interim_tp,
+            'sl_dist_initial': orig_sl_dist, 'order_uid': audit_uid, 'opp_id': audit_opp_id,
+        }
+        _place_protective_orders(exchange, sym, _interim_pos)
+    except Exception as _pe:
+        log.debug(f"[Slicer-Mkt-Entry] interim protection note {sym}: {_pe}")
+
+    entry_fi = max(0, min(sig.feat_idx, len(ad.E_therm) - 1)) if ad is not None else 0
+    rec = {
+        'order_id': last_oid,
+        'sym': sym, 'side': side, 'action': sig.action,
+        'qty': float(total_qty), 'price': float(vwap),
+        'orig_sl_dist': orig_sl_dist, 'orig_tp_dist': orig_tp_dist,
+        'T_info': float(sig.T_info_val), 'dyn_risk': float(sig.dynamic_risk),
+        'leverage': int(leverage), 'entry_fi': int(entry_fi),
+        'placed_at': time.time(), 'timeout_s': float(timeout_s),
+        'status': 'closed', 'filled': float(total_filled), 'avg_price': float(vwap),
+        'signal_ref': sig, '_orig_score': float(getattr(sig, 'score', 0.0)),
+        'score_ref': float(sig.score), 'capital_at_placement': 0.0,
+        'mmr_at_placement': float(_get_mmr_for_symbol(exchange, sym)),
+        'entry_ref_price': float(getattr(sig, 'entry_ref_price', 0.0) or sig.price),
+        'entry_base_dip': float(getattr(sig, 'entry_base_dip', 0.0)),
+        'decay_stage': 0, 'ad_ref': ad,
+        'execution_mode': 'sliced_marketable',
+        'marketable_px': float(vwap),
+        'order_uid': audit_uid, 'opp_id': audit_opp_id,
+        'is_sliced': True, 'is_marketable_burst': True,
+        'child_orders': [],
+    }
+    _PENDING_ORDERS[sym] = rec
+    _lat_ms = round((time.time() - t_start) * 1000.0, 1)
+    _audit_emit_order(
+        audit_uid, audit_opp_id, sym, 'ENTRY', 'FILLED',
+        exchange_order_id=last_oid, side=side, exec_mode='sliced_marketable',
+        requested_qty=float(total_qty), filled_qty=float(total_filled),
+        avg_fill_price=float(vwap), latency_ms=_lat_ms,
+        note=f"chunks={len(chunks)} fill={total_filled/total_qty*100:.1f}%",
+    )
+    log.info(
+        f"✅ [Slicer-Mkt-Entry] {sig.action} {sym} filled {total_filled:.6f}/{total_qty:.6f} "
+        f"@ VWAP={vwap:.6f} in {_lat_ms:.0f}ms"
+    )
+    return rec
+
+
+def _execute_sliced_limit_entry(exchange, sym: str, side: str, total_qty: float,
+                                chunks: List[float], base_target: float, sig, ad,
+                                leverage: int, timeout_s: float, audit_uid: str,
+                                audit_opp_id: str, t_start: float) -> Optional[Dict]:
+    """
+    Fast parallel stacked GTX Limit entry for large orders:
+      - Places slices stacked tightly (0, 1, 2 ticks) safely inside best bid/ask
+      - Submits concurrently via ThreadPoolExecutor for simultaneous queue priority
+    """
+    try:
+        ob = _safe_api_call(exchange, 'fetch_order_book', sym, limit=5, weight=2.0, retries=1)
+        bb, ba = float(ob['bids'][0][0]), float(ob['asks'][0][0])
+    except Exception:
+        bb, ba = 0.0, 0.0
+
+    tick = _get_tick_size(exchange, sym) or (base_target * 1e-5)
+    stack_ticks = int(getattr(CFG, 'SLICER_LIMIT_STACK_TICKS', 1))
+    max_clamp_bps = _compute_dynamic_clamp_bps(ad, sig)
+
+    anchor_px = float(base_target)
+    if bb > 0 and ba > 0:
+        if side == 'buy' and anchor_px >= ba:
+            anchor_px = min(bb, ba - tick)
+        elif side == 'sell' and anchor_px <= bb:
+            anchor_px = max(ba, bb + tick)
+        if abs(base_target - anchor_px) / max(base_target, 1e-12) * 1e4 > max_clamp_bps:
+            try:
+                sig._defer_reason = f'clamp_exceeded({max_clamp_bps:.1f}bps)'
+            except Exception:
+                pass
+            log.info(f"[Slicer-GTX] {sym} deferred: crossed beyond dynamic clamp ({max_clamp_bps:.1f}bps)")
+            return None
+
+    # Build stacked prices
+    tasks = []
+    for idx, cq in enumerate(chunks):
+        off_t = idx * stack_ticks * tick
+        px_i = (anchor_px - off_t) if side == 'buy' else (anchor_px + off_t)
+        try:
+            px_i = float(exchange.price_to_precision(sym, px_i))
+        except Exception:
+            pass
+        tasks.append((idx, cq, px_i))
+
+    def _submit_one(item):
+        _idx, _cq, _px = item
+        _cuid = f"{audit_uid}_L{_idx}"
+        try:
+            o = exchange.create_order(sym, 'limit', side, _cq, _px, params={'timeInForce': 'GTX'})
+            _oid = str(o.get('id') or '')
+            _audit_emit_order(
+                _cuid, audit_opp_id, sym, 'ENTRY', 'OPEN',
+                exchange_order_id=_oid, side=side, order_type='limit',
+                exec_mode='sliced_gtx', requested_qty=_cq, requested_price=_px,
+                note=f"stack #{_idx+1}/{len(chunks)}",
+            )
+            return {'idx': _idx, 'order_id': _oid, 'qty': float(_cq), 'price': float(_px),
+                    'filled': 0.0, 'avg_price': 0.0, 'status': 'open', 'order_uid': _cuid}
+        except Exception as _e:
+            _audit_emit_order(
+                _cuid, audit_opp_id, sym, 'ENTRY', 'REJECTED',
+                side=side, exec_mode='sliced_gtx', requested_qty=_cq, requested_price=_px,
+                error=str(_e)[:120],
+            )
+            return None
+
+    workers = min(len(tasks), int(getattr(CFG, 'SLICER_LIMIT_BATCH_WORKERS', 5)))
+    children = []
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        for res in ex.map(_submit_one, tasks):
+            if res is not None:
+                children.append(res)
+
+    if not children:
+        return None
+
+    entry_fi = max(0, min(sig.feat_idx, len(ad.E_therm) - 1)) if ad is not None else 0
+    rec = {
+        'order_id': children[0]['order_id'],
+        'sym': sym, 'side': side, 'action': sig.action,
+        'qty': float(sum(c['qty'] for c in children)), 'price': float(anchor_px),
+        'orig_sl_dist': float(abs(sig.price - sig.sl)),
+        'orig_tp_dist': float(abs(sig.tp1 - sig.price)),
+        'T_info': float(sig.T_info_val), 'dyn_risk': float(sig.dynamic_risk),
+        'leverage': int(leverage), 'entry_fi': int(entry_fi),
+        'placed_at': time.time(), 'timeout_s': float(timeout_s),
+        'status': 'open', 'filled': 0.0, 'avg_price': 0.0,
+        'signal_ref': sig, '_orig_score': float(getattr(sig, 'score', 0.0)),
+        'score_ref': float(sig.score), 'capital_at_placement': 0.0,
+        'mmr_at_placement': float(_get_mmr_for_symbol(exchange, sym)),
+        'entry_ref_price': float(getattr(sig, 'entry_ref_price', 0.0) or sig.price),
+        'entry_base_dip': float(getattr(sig, 'entry_base_dip', 0.0)),
+        'decay_stage': 0, 'ad_ref': ad,
+        'execution_mode': 'sliced_gtx', 'marketable_px': 0.0,
+        'order_uid': audit_uid, 'opp_id': audit_opp_id,
+        'is_sliced': True, 'is_marketable_burst': False,
+        'child_orders': children,
+    }
+    _PENDING_ORDERS[sym] = rec
+    log.info(
+        f"📚 [Slicer-GTX-Entry] {sig.action} {sym} stacked {len(children)}/{len(chunks)} "
+        f"slices @ ~{anchor_px:.6f} in {(time.time()-t_start)*1000:.0f}ms"
+    )
+    return rec
+
+
+def _sweep_sliced_pending_once(exchange, sym: str, rec: Dict) -> Dict:
+    """Aggregates fills & VWAP across all child orders of a sliced Limit entry."""
+    if rec.get('is_marketable_burst'):
+        return rec
+    children = rec.get('child_orders') or []
+    if not children:
+        rec['status'] = 'canceled'
+        return rec
+
+    open_map = {}
+    try:
+        for o in (_safe_api_call(exchange, 'fetch_open_orders', sym, weight=1.0, retries=1) or []):
+            open_map[str(o.get('id'))] = o
+    except Exception:
+        pass
+
+    tot_f = 0.0
+    tot_c = 0.0
+    any_open = False
+    for ch in children:
+        oid = str(ch.get('order_id') or '')
+        if not oid:
+            continue
+        prev_st = str(ch.get('status') or 'open')
+        prev_f = float(ch.get('filled') or 0.0)
+        o_obj = open_map.get(oid)
+        if o_obj is None and prev_st in ('open', 'new', 'partially_filled'):
+            try:
+                o_obj = _safe_api_call(exchange, 'fetch_order', oid, sym, weight=1.0, retries=1)
+            except Exception:
+                o_obj = None
+        if o_obj is not None:
+            st = str(o_obj.get('status') or prev_st)
+            fq = float(o_obj.get('filled') or prev_f)
+            fp = float(o_obj.get('average') or o_obj.get('price') or ch.get('price') or 0.0)
+            ch['status'] = st
+            ch['filled'] = fq
+            ch['avg_price'] = fp
+            if st != prev_st or abs(fq - prev_f) > 1e-12:
+                _audit_emit_order(
+                    ch.get('order_uid', oid), rec.get('opp_id', ''), sym, 'ENTRY',
+                    ('FILLED' if st == 'closed' and fq > 0 else st.upper()),
+                    exchange_order_id=oid, side=rec.get('side', ''), exec_mode='sliced_gtx',
+                    requested_qty=ch.get('qty'), filled_qty=fq, avg_fill_price=fp,
+                )
+        if ch.get('status') in ('open', 'new', 'partially_filled'):
+            any_open = True
+        fq_c = float(ch.get('filled') or 0.0)
+        fp_c = float(ch.get('avg_price') or ch.get('price') or 0.0)
+        if fq_c > 0 and fp_c > 0:
+            tot_f += fq_c
+            tot_c += fq_c * fp_c
+
+    rec['filled'] = tot_f
+    rec['avg_price'] = (tot_c / tot_f) if tot_f > 0 else 0.0
+    rec['updated_ts'] = time.time()
+
+    # Interim protection as soon as partial slices fill while others rest
+    if tot_f > 0 and any_open and not rec.get('_interim_prot_qty') or (
+        tot_f > float(rec.get('_interim_prot_qty') or 0.0) * 1.15 and any_open
+    ):
+        try:
+            _vwap_i = rec['avg_price']
+            _ad_sw = rec.get('ad_ref')
+            _fi_sw = int(rec.get('entry_fi') or 0)
+            _sb_sw = (float(_ad_sw.E_therm[_fi_sw])
+                      if (_ad_sw is not None and 0 <= _fi_sw < len(_ad_sw.E_therm))
+                      else None)
+            _sd_i = float(rec.get('orig_sl_dist') or _vwap_i * _dynamic_fallback_sl_frac(_sb_sw))
+            _sl_i = (_vwap_i - _sd_i) if rec['action'] == 'BUY' else (_vwap_i + _sd_i)
+            _safe_api_call(
+                exchange, 'create_order', sym, 'STOP_MARKET',
+                ('sell' if rec['action'] == 'BUY' else 'buy'),
+                _snap_qty(exchange, sym, tot_f), None,
+                allow_retry=False, weight=1.0,
+                params={'stopPrice': float(exchange.price_to_precision(sym, _sl_i)), 'reduceOnly': True},
+            )
+            rec['_interim_prot_qty'] = tot_f
+        except Exception:
+            pass
+
+    if not any_open:
+        rec['status'] = 'closed' if tot_f > 0 else 'canceled'
+    elif tot_f > 0:
+        ts_p = rec.setdefault('_partial_seen_ts', time.time())
+        if time.time() - float(ts_p) >= float(_lv_cfg('LIVE_PARTIAL_WAIT_S', 20.0)):
+            for ch in children:
+                if ch.get('status') in ('open', 'new', 'partially_filled'):
+                    try:
+                        _safe_api_call(exchange, 'cancel_order', ch['order_id'], sym, weight=1.0)
+                    except Exception:
+                        pass
+            rec['status'] = 'closed'
+    return rec
+
+
+def _cancel_sliced_pending(exchange, sym: str, rec: Dict) -> None:
+    for ch in (rec.get('child_orders') or []):
+        if ch.get('status') in ('open', 'new', 'partially_filled') and ch.get('order_id'):
+            try:
+                _safe_api_call(exchange, 'cancel_order', ch['order_id'], sym, weight=1.0)
+            except Exception:
+                pass
+
+
+def _execute_sliced_exit(exchange, sym: str, side: str, total_qty: float,
+                         pos: Dict, exit_rsn: str, allow_market_fallback: bool,
+                         cross_spread: bool, max_wait_s: int) -> Dict:
+    """
+    Closed-loop anti-liquidation sliced exit engine:
+      - Verifies real exchange positionAmt
+      - Checks distance to liquidation (jumps straight to Panic Market Sweep if >= 50%)
+      - Runs Wave-1 Marketable (25bps) -> Wave-2 Wider Marketable (75bps) -> Wave-3 Market Sweep
+    """
+    t0 = time.time()
+    pacing_s = max(0.03, float(getattr(CFG, 'SLICER_PACING_MS', 80)) / 1000.0)
+    audit_uid = _AUDIT.new_order_uid(sym, 'SLICED_EXIT')
+    opp_id = str(pos.get('opp_id') or '')
+
+    # Refresh real exchange qty
+    rem_qty = float(total_qty)
+    ex_map = _lv_fetch_positions(exchange, [sym])
+    if ex_map is not None:
+        if sym not in ex_map:
+            return {'filled_qty': 0.0, 'avg_price': 0.0, 'fill_ratio': 0.0, 'reason': 'already_flat'}
+        rem_qty = float(ex_map[sym]['qty'])
+
+    # Check liquidation proximity
+    _force_panic = ('Emergency LiqProximity' in exit_rsn) or ('SL-Gap-Escalation' in exit_rsn)
+    try:
+        _tk_e = _safe_api_call(exchange, 'fetch_ticker', sym, weight=2.0, retries=1)
+        _px_now = float(_tk_e.get('last') or 0.0)
+        _liq_p = float(pos.get('liq_price_estimated') or 0.0)
+        _ent_p = float(pos.get('entry') or 0.0)
+        if _px_now > 0 and _liq_p > 0 and _ent_p > 0:
+            _g_l = abs(_ent_p - _liq_p)
+            _prog_l = ((_ent_p - _px_now) / _g_l) if pos['action'] == 'BUY' else ((_px_now - _ent_p) / _g_l)
+            if _prog_l >= float(getattr(CFG, 'SLICER_EXIT_ESCALATION_LIQ_PCT', 0.50)):
+                _force_panic = True
+                log.warning(f"🚨 [Slicer-Exit] {sym} LiqProgress={_prog_l*100:.0f}% — Panic Market Sweep!")
+    except Exception:
+        _px_now = float(pos.get('entry') or 0.0)
+
+    total_filled = 0.0
+    total_cost = 0.0
+    orig_rem = rem_qty
+
+    def _run_burst(qty_left: float, mode_tag: str, buf_bps: float, use_market: bool) -> float:
+        nonlocal total_filled, total_cost
+        try:
+            ob = _safe_api_call(exchange, 'fetch_order_book', sym, limit=5, weight=2.0, retries=1)
+        except Exception:
+            ob = None
+        _ref_p = _px_now if _px_now > 0 else float(pos.get('entry') or 1.0)
+        chunks = _plan_order_chunks(exchange, sym, qty_left, _ref_p, is_market_like=True, ob=ob, side=side)
+        if not chunks:
+            return qty_left
+        if use_market and len(chunks) > 1:
+            def _panic_one(_item):
+                _ci, _cq = _item
+                try:
+                    _slicer_throttle_order_rate()
+                    o = _safe_api_call(
+                        exchange, 'create_order', sym, 'market', side, _cq, None,
+                        allow_retry=False, weight=1.0, params={'reduceOnly': True},
+                    )
+                    oid = str(o.get('id') or '')
+                    fq = float(o.get('filled') or 0.0)
+                    fp = float(o.get('average') or o.get('price') or _ref_p)
+                    if fq <= 0.0 and oid:
+                        v = verify_fill(exchange, oid, sym, timeout_s=1.0)
+                        if v and v.get('filled'):
+                            fq = float(v.get('qty') or 0.0)
+                            fp = float(v.get('avg_price') or fp)
+                    if fq > 0:
+                        _audit_emit_order(
+                            f"{audit_uid}_{mode_tag}_{_ci}", opp_id, sym, 'EXIT', 'FILLED',
+                            exchange_order_id=oid, side=side, exec_mode=mode_tag,
+                            requested_qty=_cq, filled_qty=fq, avg_fill_price=fp, note=exit_rsn[:60],
+                        )
+                    return (fq, fp)
+                except Exception as _e:
+                    log.warning(f"[Slicer-Exit] {sym} {mode_tag} #{_ci} failed: {_e}")
+                    _audit_emit_order(
+                        f"{audit_uid}_{mode_tag}_{_ci}", opp_id, sym, 'EXIT', 'REJECTED',
+                        side=side, exec_mode=mode_tag, requested_qty=_cq, error=str(_e)[:120],
+                    )
+                    return (0.0, 0.0)
+            with ThreadPoolExecutor(max_workers=min(len(chunks), 6)) as _pe:
+                for _fq, _fp in _pe.map(_panic_one, list(enumerate(chunks))):
+                    if _fq > 0:
+                        total_filled += _fq
+                        total_cost += _fq * _fp
+                        qty_left = max(0.0, qty_left - _fq)
+            return qty_left
+
+        for _ci, _cq in enumerate(chunks):
+            _ob_c = None
+            try:
+                if use_market:
+                    _slicer_throttle_order_rate()
+                    o = _safe_api_call(
+                        exchange, 'create_order', sym, 'market', side, _cq, None,
+                        allow_retry=False, weight=1.0, params={'reduceOnly': True},
+                    )
+                    _px_req = _ref_p
+                else:
+                    _ob_c = _safe_api_call(exchange, 'fetch_order_book', sym, limit=5, weight=2.0, retries=1)
+                    _bb = float(_ob_c['bids'][0][0])
+                    _ba = float(_ob_c['asks'][0][0])
+                    _px_req = (_ba * (1.0 + buf_bps * 1e-4)) if side == 'buy' else (_bb * (1.0 - buf_bps * 1e-4))
+                    try:
+                        _px_req = float(exchange.price_to_precision(sym, _px_req))
+                    except Exception:
+                        pass
+                    _slicer_throttle_order_rate()
+                    o = _safe_api_call(
+                        exchange, 'create_order', sym, 'limit', side, _cq, _px_req,
+                        allow_retry=False, weight=1.0, params={'timeInForce': 'IOC', 'reduceOnly': True},
+                    )
+                oid = str(o.get('id') or '')
+                fq = float(o.get('filled') or 0.0)
+                fp = float(o.get('average') or o.get('price') or _px_req)
+                if fq <= 0.0 and oid:
+                    v = verify_fill(exchange, oid, sym, timeout_s=1.0)
+                    if v and v.get('filled'):
+                        fq = float(v.get('qty') or 0.0)
+                        fp = float(v.get('avg_price') or fp)
+                if fq > 0:
+                    total_filled += fq
+                    total_cost += fq * fp
+                    qty_left = max(0.0, qty_left - fq)
+                    _audit_emit_order(
+                        f"{audit_uid}_{mode_tag}_{_ci}", opp_id, sym, 'EXIT', 'FILLED',
+                        exchange_order_id=oid, side=side, exec_mode=mode_tag,
+                        requested_qty=_cq, filled_qty=fq, avg_fill_price=fp,
+                        note=exit_rsn[:60],
+                    )
+            except Exception as _e:
+                log.warning(f"[Slicer-Exit] {sym} {mode_tag} #{_ci} failed: {_e}")
+                _audit_emit_order(
+                    f"{audit_uid}_{mode_tag}_{_ci}", opp_id, sym, 'EXIT', 'REJECTED',
+                    side=side, exec_mode=mode_tag, requested_qty=_cq, error=str(_e)[:120],
+                )
+            if _ci < len(chunks) - 1:
+                time.sleep(_adaptive_slice_pacing(_ob_c, side, _cq, pacing_s))
+        return qty_left
+
+    # Execute escalation waves
+    if _force_panic:
+        rem_qty = _run_burst(rem_qty, 'panic_market', 0.0, use_market=True)
+    else:
+        _b1 = float(getattr(CFG, 'PO_EXIT_CROSS_BUFFER_BPS', 25.0))
+        rem_qty = _run_burst(rem_qty, 'sliced_mkt_w1', _b1, use_market=False)
+        if rem_qty > _lv_min_amount(exchange, sym) and rem_qty > orig_rem * 0.02:
+            rem_qty = _run_burst(rem_qty, 'sliced_mkt_w2', max(75.0, _b1 * 3.0), use_market=False)
+        if (rem_qty > _lv_min_amount(exchange, sym) and rem_qty > orig_rem * 0.02
+                and (allow_market_fallback or (time.time() - t0) >= max_wait_s)):
+            rem_qty = _run_burst(rem_qty, 'sliced_market_fb', 0.0, use_market=True)
+
+    if total_filled <= 0.0:
+        return {'filled_qty': 0.0, 'avg_price': 0.0, 'fill_ratio': 0.0, 'reason': 'no_fill'}
+
+    vwap = total_cost / total_filled
+    return {
+        'filled_qty': float(total_filled),
+        'avg_price': float(vwap),
+        'fill_ratio': float(total_filled / max(orig_rem, 1e-12)),
+        'reason': ('panic_market' if _force_panic else 'sliced_marketable'),
+    }
+
+
+# ════════════════════════════════════════════════════════════════
+# § 18.985  PHASE-2: SAFE API WRAPPER, FUNDING GUARD & ASYNC AUDIT
+# ════════════════════════════════════════════════════════════════
+import queue as _audit_queue_mod
+import atexit as _audit_atexit_mod
+
+_API_GLOBAL_BACKOFF_UNTIL: float = 0.0
+_API_BACKOFF_STEP: float = 0.0
+_FUNDING_CACHE: Dict[str, Tuple[float, float]] = {}  # {sym: (rate, ts)}
+
+
+def _safe_api_call(exchange, method_name: str, *args, weight: float = 1.0,
+                   retries: int = 2, allow_retry: bool = True, **kwargs):
+    """
+    Unified safe REST wrapper with rate tracking, exponential backoff,
+    429/418 global cooldown, and -1021 time resync.
+    """
+    global _API_GLOBAL_BACKOFF_UNTIL, _API_BACKOFF_STEP
+    fn = getattr(exchange, method_name)
+    max_tries = (max(1, int(retries)) + 1) if allow_retry else 1
+    last_err = None
+
+    for attempt in range(max_tries):
+        now = time.time()
+        if now < _API_GLOBAL_BACKOFF_UNTIL:
+            wait_s = min(_API_GLOBAL_BACKOFF_UNTIL - now, 5.0)
+            if wait_s > 0:
+                time.sleep(wait_s)
+        try:
+            _rate_record(float(weight))
+            res = fn(*args, **kwargs)
+            _API_BACKOFF_STEP = 0.0
+            return res
+        except Exception as e:
+            last_err = e
+            msg = str(e)
+            ename = type(e).__name__
+            if "-1021" in msg or "Timestamp for this request" in msg:
+                try:
+                    _time_resync(exchange, f"api_err:{method_name}")
+                except Exception:
+                    pass
+            is_rl = ("429" in msg or "418" in msg or "RateLimit" in ename
+                     or "DDoS" in ename or "Too many requests" in msg)
+            if is_rl:
+                step = min(120.0, max(2.0, _API_BACKOFF_STEP * 2.0))
+                if "418" in msg:
+                    step = max(step, 60.0)
+                _API_BACKOFF_STEP = step
+                _API_GLOBAL_BACKOFF_UNTIL = time.time() + step
+                log.warning(f"[SafeAPI] {method_name} rate-limited ({ename}) — cooldown {step:.1f}s")
+                if attempt < max_tries - 1:
+                    time.sleep(min(step, 3.0))
+                    continue
+                raise
+            is_transient = ("NetworkError" in ename or "RequestTimeout" in ename
+                            or "ExchangeNotAvailable" in ename or "-1001" in msg
+                            or "timed out" in msg.lower())
+            if is_transient and attempt < max_tries - 1:
+                time.sleep(0.4 * (2 ** attempt))
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
+
+
+def _get_cached_funding_rate(exchange, sym: str) -> Optional[float]:
+    """Cached live funding rate (15m TTL) for zero-latency entry check."""
+    if not getattr(CFG, 'LIVE_FUNDING_GUARD_ENABLED', True) or exchange is None:
+        return None
+    now = time.time()
+    ttl = float(getattr(CFG, 'LIVE_FUNDING_CACHE_S', 900.0))
+    cached = _FUNDING_CACHE.get(sym)
+    if cached is not None and (now - cached[1]) < ttl:
+        return cached[0]
+    try:
+        fr = _safe_api_call(exchange, 'fetch_funding_rate', sym, weight=1.0, retries=1)
+        rate = float(fr.get('fundingRate') if isinstance(fr, dict) else 0.0)
+        if np.isfinite(rate):
+            _FUNDING_CACHE[sym] = (rate, now)
+            return rate
+    except Exception as e:
+        log.debug(f"[FundingGuard] {sym} fetch failed: {e}")
+    return cached[0] if cached is not None else None
+
+
+def _check_funding_guard(exchange, sym: str, action: str) -> Tuple[bool, Optional[float], str]:
+    """Returns (allowed, rate, reason)."""
+    if not getattr(CFG, 'LIVE_FUNDING_GUARD_ENABLED', True):
+        return True, None, "disabled"
+    rate = _get_cached_funding_rate(exchange, sym)
+    if rate is None:
+        return True, None, "unavailable"
+    max_r = float(getattr(CFG, 'LIVE_FUNDING_MAX_ADVERSE_RATE', 0.0008))
+    if action == "BUY" and rate > max_r:
+        return False, rate, f"adverse_funding_long({rate*100:+.4f}%>{max_r*100:.3f}%)"
+    if action == "SELL" and rate < -max_r:
+        return False, rate, f"adverse_funding_short({rate*100:+.4f}%<-{max_r*100:.3f}%)"
+    return True, rate, "ok"
+
+
+class _AsyncAuditManager:
+    """
+    Zero-latency non-blocking audit writer.
+    Main trading loop calls queue.put_nowait() (~2 microseconds).
+    Background daemon thread persists both JSONL stream and structured JSON state.
+    """
+    def __init__(self):
+        self.enabled = False
+        self.mode = "live"
+        self.q = _audit_queue_mod.Queue(maxsize=10000)
+        self.th = None
+        self.stop_ev = _th2.Event()
+        self.jsonl_path = ""
+        self.json_path = ""
+        self.seen_opps: set = set()
+        self.opps_list: List[Dict] = []
+        self.orders_map: Dict[str, Dict] = {}
+        self.summary: Dict = {
+            'opportunities_total': 0,
+            'opportunities_accepted': 0,
+            'opportunities_rejected': 0,
+            'reject_reasons': {},
+            'orders_total': 0,
+            'orders_by_status': {},
+        }
+        self._dirty = False
+        self._last_json_flush = 0.0
+        self._order_seq = 0
+
+    def start(self, mode: str) -> None:
+        if not getattr(CFG, 'AUDIT_ENABLED', True):
+            return
+        if self.th is not None and self.th.is_alive():
+            return
+        self.mode = str(mode)
+        self.jsonl_path = f"audit_events_{self.mode}.jsonl"
+        self.json_path = f"audit_state_{self.mode}.json"
+        self.enabled = True
+        # Restore prior structured snapshot if present
+        if os.path.exists(self.json_path):
+            try:
+                with open(self.json_path, "r", encoding="utf-8") as f:
+                    prev = json.load(f)
+                self.opps_list = list(prev.get("opportunities") or [])
+                self.orders_map = dict(prev.get("orders") or {})
+                if isinstance(prev.get("summary"), dict):
+                    self.summary.update(prev["summary"])
+                for op in self.opps_list:
+                    _ok = op.get("dedup_key")
+                    if _ok:
+                        self.seen_opps.add(_ok)
+            except Exception as e:
+                log.debug(f"[Audit] restore snapshot skipped: {e}")
+
+        self.stop_ev.clear()
+        self.th = _th2.Thread(target=self._worker, daemon=True, name="audit-writer")
+        self.th.start()
+        log.info(f"[Audit] Async writer started -> {self.json_path} & {self.jsonl_path}")
+
+    def stop(self) -> None:
+        if not self.enabled:
+            return
+        self.stop_ev.set()
+        if self.th is not None and self.th.is_alive():
+            self.th.join(timeout=3.0)
+        self._drain_and_flush(force=True)
+
+    def _enqueue(self, item: Dict) -> None:
+        if not self.enabled:
+            return
+        try:
+            self.q.put_nowait(item)
+        except Exception:
+            pass  # Never block trading thread
+
+    def new_order_uid(self, sym: str, role: str) -> str:
+        self._order_seq += 1
+        safe = sym.replace("/", "_").replace(":", "_")
+        return f"{safe}_{role}_{int(time.time())}_{self._order_seq:05d}"
+
+    def _apply_item(self, item: Dict, jfh) -> None:
+        kind = item.get("_kind")
+        try:
+            jfh.write(json.dumps(item, default=str) + "\n")
+        except Exception:
+            pass
+
+        if kind == "opp":
+            self.opps_list.append(item)
+            cap = int(getattr(CFG, 'AUDIT_JSON_MAX_RECORDS', 2000))
+            if len(self.opps_list) > cap:
+                self.opps_list = self.opps_list[-cap:]
+            self.summary['opportunities_total'] = int(self.summary.get('opportunities_total', 0)) + 1
+            if item.get('decision') == 'ACCEPTED':
+                self.summary['opportunities_accepted'] = int(self.summary.get('opportunities_accepted', 0)) + 1
+            else:
+                self.summary['opportunities_rejected'] = int(self.summary.get('opportunities_rejected', 0)) + 1
+                rsn = str(item.get('reject_reason') or 'unknown').split('(')[0]
+                rr = self.summary.setdefault('reject_reasons', {})
+                rr[rsn] = int(rr.get(rsn, 0)) + 1
+            self._dirty = True
+
+        elif kind == "order":
+            uid = str(item.get('order_uid') or '')
+            if not uid:
+                return
+            st = str(item.get('status') or 'UNKNOWN')
+            now_iso = str(item.get('iso') or '')
+            rec = self.orders_map.get(uid)
+            if rec is None:
+                rec = {
+                    'order_uid': uid,
+                    'opp_id': item.get('opp_id', ''),
+                    'symbol': item.get('symbol', ''),
+                    'role': item.get('role', ''),
+                    'side': item.get('side', ''),
+                    'order_type': item.get('order_type', ''),
+                    'exec_mode': item.get('exec_mode', ''),
+                    'exchange_order_id': item.get('exchange_order_id', ''),
+                    'client_order_id': item.get('client_order_id', ''),
+                    'requested_qty': item.get('requested_qty'),
+                    'requested_price': item.get('requested_price'),
+                    'stop_price': item.get('stop_price'),
+                    'best_bid': item.get('best_bid'),
+                    'best_ask': item.get('best_ask'),
+                    'spread_bps': item.get('spread_bps'),
+                    'created_at': now_iso,
+                    'updated_at': now_iso,
+                    'status': st,
+                    'filled_qty': item.get('filled_qty', 0.0),
+                    'avg_fill_price': item.get('avg_fill_price', 0.0),
+                    'slippage_bps': item.get('slippage_bps'),
+                    'latency_ms': item.get('latency_ms'),
+                    'net_pnl': item.get('net_pnl'),
+                    'exit_reason': item.get('exit_reason'),
+                    'error': item.get('error'),
+                    'history': [],
+                }
+                self.orders_map[uid] = rec
+                self.summary['orders_total'] = int(self.summary.get('orders_total', 0)) + 1
+            else:
+                for k in ('exchange_order_id', 'client_order_id', 'filled_qty',
+                          'avg_fill_price', 'slippage_bps', 'latency_ms',
+                          'net_pnl', 'exit_reason', 'error', 'exec_mode'):
+                    if item.get(k) is not None and item.get(k) != '':
+                        rec[k] = item[k]
+                rec['status'] = st
+                rec['updated_at'] = now_iso
+
+            rec['history'].append({
+                'ts': item.get('ts'),
+                'iso': now_iso,
+                'status': st,
+                'filled_qty': item.get('filled_qty'),
+                'avg_fill_price': item.get('avg_fill_price'),
+                'note': item.get('note', ''),
+            })
+            if len(rec['history']) > 50:
+                rec['history'] = rec['history'][-50:]
+
+            # Prune rolling orders map
+            cap = int(getattr(CFG, 'AUDIT_JSON_MAX_RECORDS', 2000))
+            if len(self.orders_map) > cap:
+                for _ok in list(self.orders_map.keys())[:len(self.orders_map) - cap]:
+                    self.orders_map.pop(_ok, None)
+
+            # Recompute status breakdown
+            sb = {}
+            for _o in self.orders_map.values():
+                _ost = str(_o.get('status') or '?')
+                sb[_ost] = sb.get(_ost, 0) + 1
+            self.summary['orders_by_status'] = sb
+            self._dirty = True
+
+    def _flush_json(self) -> None:
+        if not self._dirty or not self.json_path:
+            return
+        try:
+            payload = {
+                'mode': self.mode,
+                'updated_at': datetime.now(timezone.utc).isoformat(),
+                'summary': self.summary,
+                'opportunities': self.opps_list,
+                'orders': self.orders_map,
+            }
+            tmp = self.json_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, default=str)
+            os.replace(tmp, self.json_path)
+            self._dirty = False
+            self._last_json_flush = time.time()
+        except Exception as e:
+            log.debug(f"[Audit] json flush failed: {e}")
+
+    def _drain_and_flush(self, force: bool = False) -> None:
+        batch = []
+        while True:
+            try:
+                batch.append(self.q.get_nowait())
+            except Exception:
+                break
+        if batch and self.jsonl_path:
+            try:
+                with open(self.jsonl_path, "a", encoding="utf-8") as jfh:
+                    for it in batch:
+                        self._apply_item(it, jfh)
+            except Exception as e:
+                log.debug(f"[Audit] jsonl write failed: {e}")
+        flush_iv = float(getattr(CFG, 'AUDIT_JSON_FLUSH_S', 5.0))
+        if force or (self._dirty and (time.time() - self._last_json_flush) >= flush_iv):
+            self._flush_json()
+
+    def _worker(self) -> None:
+        while not self.stop_ev.is_set():
+            self._drain_and_flush(force=False)
+            self.stop_ev.wait(0.5)
+        self._drain_and_flush(force=True)
+
+
+_AUDIT = _AsyncAuditManager()
+_audit_atexit_mod.register(_AUDIT.stop)
+
+
+def _audit_opp_dedup_key(sig) -> str:
+    try:
+        _ts = pd.Timestamp(sig.timestamp)
+        if _ts.tz is None:
+            _ts = _ts.tz_localize('UTC')
+        return f"{sig.symbol}|{int(_ts.timestamp())}|{sig.action}"
+    except Exception:
+        return f"{getattr(sig, 'symbol', '?')}|{getattr(sig, 'close_idx', 0)}|{getattr(sig, 'action', '?')}"
+
+
+def _audit_build_opp_snapshot(sig, ad) -> Dict:
+    fi = int(getattr(sig, 'feat_idx', -1))
+    ci = int(getattr(sig, 'close_idx', -1))
+    p_sig = float(getattr(sig, 'price', 0.0) or 0.0)
+    sl = float(getattr(sig, 'sl', 0.0) or 0.0)
+    tp = float(getattr(sig, 'tp1', 0.0) or 0.0)
+    sl_dist = abs(p_sig - sl)
+    snap = {
+        '_kind': 'opp',
+        'ts': time.time(),
+        'iso': datetime.now(timezone.utc).isoformat(),
+        'opp_id': f"{sig.symbol.replace('/', '_')}_{int(time.time())}_{ci}_{sig.action}",
+        'dedup_key': _audit_opp_dedup_key(sig),
+        'symbol': str(sig.symbol),
+        'action': str(sig.action),
+        'timeframe': str(CFG.timeframe),
+        'bar_open_ts': str(sig.timestamp),
+        'close_idx': ci,
+        'feat_idx': fi,
+        'score': float(getattr(sig, 'score', 0.0)),
+        'signal_price': p_sig,
+        'sl': sl,
+        'tp1': tp,
+        'sl_dist_frac': (sl_dist / p_sig) if p_sig > 0 else 0.0,
+        'rr_design': (abs(tp - p_sig) / sl_dist) if sl_dist > 1e-12 else 0.0,
+        'atr': float(getattr(sig, 'atr', 0.0)),
+        'adv_usd': float(getattr(sig, 'adv_usd', 0.0)),
+        'tri_val': float(getattr(sig, 'tri_val', 0.0)),
+        'T_info': float(getattr(sig, 'T_info_val', 0.0)),
+        'dynamic_risk': float(getattr(sig, 'dynamic_risk', 0.0)),
+        'P_activation': float(getattr(sig, 'mfal_p_act', 0.0)),
+    }
+    if ad is not None:
+        try:
+            if 0 <= ci < len(ad.closes):
+                snap['bar_close_px'] = float(ad.closes[ci])
+                snap['bar_high_px'] = float(ad.highs[ci])
+                snap['bar_low_px'] = float(ad.lows[ci])
+                snap['bar_volume'] = float(ad.volumes[ci])
+            if 0 <= ci < len(ad.ema200):
+                snap['ema200'] = float(ad.ema200[ci])
+                if ci >= 50:
+                    snap['ema_slope_50'] = float((ad.ema200[ci] - ad.ema200[ci - 50]) / 50.0)
+            if 0 <= fi < len(ad.E_therm):
+                snap['sigma_bar'] = float(ad.E_therm[fi])
+                snap['geodesic_accel'] = float(ad.geodesic_accel[fi])
+                snap['friction'] = float(ad.friction[fi])
+                snap['gauge_force'] = float(ad.gauge_force[fi])
+                snap['delta_gap'] = float(ad.delta_gap[fi])
+                snap['H'] = float(ad.H[fi])
+                snap['dH'] = float(ad.dH[fi])
+                snap['dF'] = float(ad.dF[fi])
+                snap['V'] = float(ad.V[fi])
+                snap['C'] = float(ad.C[fi])
+            if 0 <= ci < len(ad.closes):
+                _zw = ad.closes[max(0, ci - CFG.N): ci]
+                if len(_zw) >= 2 and np.std(_zw) > 1e-12:
+                    snap['z_dev'] = float((ad.closes[ci] - np.mean(_zw)) / np.std(_zw))
+        except Exception:
+            pass
+    try:
+        sig._audit_opp_id = snap['opp_id']
+    except Exception:
+        pass
+    return snap
+
+
+def _audit_emit_opp(snap: Dict, decision: str, reject_reason: str = "",
+                    extra: Optional[Dict] = None) -> None:
+    if not snap:
+        return
+    dkey = snap.get('dedup_key', '')
+    if dkey and dkey in _AUDIT.seen_opps:
+        return
+    if dkey:
+        _AUDIT.seen_opps.add(dkey)
+        if len(_AUDIT.seen_opps) > 5000:
+            _AUDIT.seen_opps.clear()
+
+    snap['decision'] = decision
+    snap['reject_reason'] = reject_reason
+    if extra:
+        snap.update(extra)
+
+    if getattr(CFG, 'AUDIT_LOG_OPPORTUNITIES', True):
+        _sym = snap.get('symbol', '?')
+        _act = snap.get('action', '?')
+        _sc = float(snap.get('score', 0.0) or 0.0)
+        _px = float(snap.get('signal_price', 0.0) or 0.0)
+        _sl_f = float(snap.get('sl_dist_frac', 0.0) or 0.0) * 100.0
+        _gf = float(snap.get('gauge_force', 0.0) or 0.0)
+        _zd = float(snap.get('z_dev', 0.0) or 0.0)
+        _fr = snap.get('funding_rate')
+        _fr_s = f" fund={_fr*100:+.4f}%" if _fr is not None else ""
+        if decision == 'ACCEPTED':
+            log.info(
+                f"[OppAudit] ACCEPT {_act} {_sym} @ {_px:.6f} | "
+                f"score={_sc:.2f} z={_zd:+.2f} gauge={_gf:.4f} sl={_sl_f:.2f}% "
+                f"qty={snap.get('qty', 0):.6f} lev={snap.get('leverage', '?')}x "
+                f"risk={float(snap.get('dynamic_risk', 0))*100:.2f}%{_fr_s} "
+                f"id={snap.get('opp_id')}"
+            )
+        else:
+            log.info(
+                f"[OppAudit] REJECT {_act} {_sym} @ {_px:.6f} | "
+                f"reason={reject_reason} | score={_sc:.2f} z={_zd:+.2f} "
+                f"gauge={_gf:.4f} sl={_sl_f:.2f}%{_fr_s}"
+            )
+    _AUDIT._enqueue(snap)
+
+
+def _audit_emit_order(order_uid: str, opp_id: str, sym: str, role: str,
+                      status: str, **fields) -> None:
+    if not getattr(CFG, 'AUDIT_ENABLED', True):
+        return
+    ev = {
+        '_kind': 'order',
+        'ts': time.time(),
+        'iso': datetime.now(timezone.utc).isoformat(),
+        'order_uid': str(order_uid),
+        'opp_id': str(opp_id or ''),
+        'symbol': str(sym),
+        'role': str(role),
+        'status': str(status),
+    }
+    ev.update(fields)
+    if getattr(CFG, 'AUDIT_LOG_ORDERS', True):
+        _px_s = ev.get('avg_fill_price') or ev.get('requested_price') or ev.get('stop_price') or 0.0
+        _fq = ev.get('filled_qty')
+        _rq = ev.get('requested_qty')
+        _q_s = f"filled={_fq}/{_rq}" if (_fq is not None and _rq is not None) else f"qty={_rq or _fq or '?'}"
+        _err = f" err={ev.get('error')}" if ev.get('error') else ""
+        _note = f" [{ev.get('note')}]" if ev.get('note') else ""
+        log.info(
+            f"[OrderAudit] {role} {sym} status={status} mode={ev.get('exec_mode', '-')} "
+            f"px={float(_px_s or 0):.6f} {_q_s} oid={ev.get('exchange_order_id', '-')}{_note}{_err}"
+        )
+    _AUDIT._enqueue(ev)
+
+
+# ════════════════════════════════════════════════════════════════
+# § 18.99  PHASE-1 LIVE HARDENING HELPERS
+# ════════════════════════════════════════════════════════════════
+
+_SYMBOL_MIN_COST_CACHE: Dict[str, Tuple[float, float]] = {}
+_INSTANCE_LOCK_FH = None
+
+
+def _get_symbol_min_limits(exchange, symbol: str, price: float) -> Tuple[float, float]:
+    """
+    Returns (effective_min_notional_usd, min_amount) from exchange market limits.
+    Includes a 2% safety buffer so precision rounding never trips Binance -4164.
+    """
+    cost_min = float(getattr(CFG, 'MIN_NOTIONAL', 5.0))
+    amt_min = 0.0
+    if symbol in _SYMBOL_MIN_COST_CACHE:
+        cost_min, amt_min = _SYMBOL_MIN_COST_CACHE[symbol]
+    elif exchange is not None:
+        try:
+            mkt = exchange.market(symbol)
+            lims = mkt.get('limits') or {}
+            c_min = (lims.get('cost') or {}).get('min')
+            a_min = (lims.get('amount') or {}).get('min')
+            if c_min is not None and float(c_min) > 0:
+                cost_min = max(cost_min, float(c_min))
+            if a_min is not None and float(a_min) > 0:
+                amt_min = float(a_min)
+            _SYMBOL_MIN_COST_CACHE[symbol] = (cost_min, amt_min)
+        except Exception:
+            pass
+    eff_min = max(float(CFG.MIN_NOTIONAL), cost_min, amt_min * max(price, 0.0)) * 1.02
+    return float(eff_min), float(amt_min)
+
+
+def _acquire_instance_lock(mode: str) -> bool:
+    """Prevents launching two live/testnet instances for the same mode."""
+    global _INSTANCE_LOCK_FH
+    lock_path = f"qtt6_{mode}.lock"
+    try:
+        import fcntl
+        fh = open(lock_path, "w")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        _INSTANCE_LOCK_FH = fh
+        return True
+    except ImportError:
+        return True
+    except Exception as e:
+        log.warning(f"[Lock] lock setup warning: {e}")
+        return True
+
+
+def _run_preflight_check(exchange, cfg) -> bool:
+    """Fast pre-flight health check before live/testnet trading."""
+    print("\n" + "═" * 68)
+    print(f"  🛫 QTT Pre-Flight Health Check [{cfg.mode.upper()}]")
+    print("═" * 68)
+    ok_all = True
+
+    # 1. Time sync
+    ts_ok = _check_time_sync(exchange, warn_threshold_s=2.0)
+    print(f"  1. Time Sync (<2s)     : {'✅ OK' if ts_ok else '⚠ DRIFT > 2s'}")
+    if not ts_ok:
+        ok_all = False
+
+    # 2. Balance & API auth
+    cap_avail = float(cfg.LIVE_TRADING_CAPITAL or cfg.INITIAL_CAPITAL)
+    try:
+        bal = exchange.fetch_balance()
+        free_b = float((bal.get('USDT') or {}).get('free') or 0.0)
+        tot_b = float((bal.get('USDT') or {}).get('total') or 0.0)
+        wallet_b = _lv_wallet_usdt(bal, fallback=free_b)
+        print(f"  2. Exchange Balance    : ✅ wallet=${wallet_b:.2f}, free=${free_b:.2f}, total=${tot_b:.2f}")
+        if not cfg.LIVE_TRADING_CAPITAL or cfg.LIVE_TRADING_CAPITAL <= 0:
+            cap_avail = wallet_b
+    except Exception as e:
+        print(f"  2. Exchange Balance    : ❌ FAILED ({e})")
+        return False
+
+    # 3. Markets & MinNotional feasibility for current capital
+    try:
+        exchange.load_markets()
+        syms = scan_top_assets(exchange, min(25, int(cfg.n_assets)))
+        tks = exchange.fetch_tickers(syms[:15])
+        tradable = 0
+        blocked = []
+        est_max_not = cap_avail * float(cfg.LEVERAGE_MIN)
+        for s in syms[:15]:
+            px = float((tks.get(s) or {}).get('last') or 0.0)
+            if px <= 0:
+                continue
+            eff_min, _ = _get_symbol_min_limits(exchange, s, px)
+            if est_max_not >= eff_min:
+                tradable += 1
+            else:
+                blocked.append(f"{s}(min=${eff_min:.1f})")
+        print(f"  3. MinNotional Check   : {tradable}/{len(syms[:15])} top symbols tradable "
+              f"at ${cap_avail:.2f} × {cfg.LEVERAGE_MIN}x = ${est_max_not:.2f}")
+        if blocked:
+            print(f"     Skipped (too large) : {', '.join(blocked[:5])}")
+        if tradable == 0:
+            print("  ❌ WARNING: No symbols tradable at this capital/leverage!")
+            ok_all = False
+    except Exception as e:
+        print(f"  3. Markets Check       : ⚠ {e}")
+
+    # 4. Leverage tiers
+    try:
+        prefetch_all_leverage_tiers(exchange, ["BTC/USDT", "SOL/USDT"])
+        print("  4. Leverage Tiers API  : ✅ OK")
+    except Exception as e:
+        print(f"  4. Leverage Tiers API  : ⚠ {e}")
+
+    # 5. Webhook alert config
+    wh = os.environ.get("QTT_ALERT_WEBHOOK", "").strip()
+    print(f"  5. Alert Webhook       : {'✅ SET' if wh else '⚠ NOT SET (local alerts_<mode>.log only)'}")
+    print("═" * 68 + "\n")
+    return ok_all
+
+
+class _BackgroundRefresher:
+    """
+    Mid-candle background refresher for KMeans models, RuleFilter quantiles,
+    and correlation matrix so candle-close entry windows stay unobstructed.
+    """
+    def __init__(self):
+        self.th = None
+        self.res = None
+        self.last_km_ts = time.time()
+        self.last_rule_ts = time.time()
+
+    def maybe_start(self, cfg, cached_data, assets, cap_live, tf_sec_local) -> None:
+        if not getattr(CFG, 'LIVE_BG_REFRESH_ENABLED', True):
+            return
+        if self.th is not None and self.th.is_alive():
+            return
+        if not cached_data or not assets:
+            return
+
+        now = time.time()
+        # Only run safely away from candle close (at least 5m after open and 5m before close)
+        sec_into_bar = now % max(tf_sec_local, 60)
+        if tf_sec_local >= 1800 and (sec_into_bar < 300 or sec_into_bar > tf_sec_local - 300):
+            return
+
+        km_due = (now - self.last_km_ts) >= float(getattr(CFG, 'LIVE_KM_CACHE_HOURS', 12.0)) * 1800.0
+        rule_due = CFG.RULE_FILTER_ENABLED and (
+            (now - self.last_rule_ts) >= float(getattr(CFG, 'LIVE_RULE_REFRESH_HOURS', 12.0)) * 3600.0
+        )
+        if not (km_due or rule_due):
+            return
+
+        snap_dfs = {s: df.copy() for s, df in cached_data.items() if df is not None and len(df) >= 200}
+        snap_assets = dict(assets)
+        cap_snap = float(cap_live)
+
+        def _job():
+            out = {'km': {}, 'rule': None, 'corr': None, 'km_done': False, 'rule_done': False}
+            try:
+                if km_due:
+                    for _s, _df in snap_dfs.items():
+                        try:
+                            _ad = process_asset(_s, _df, current_capital=cap_snap)
+                            if _ad is not None and getattr(_ad, 'km', None) is not None:
+                                out['km'][_s] = {'km': _ad.km, 'k': int(_ad.dynamic_k), 'ts': time.time()}
+                                snap_assets[_s] = _ad
+                        except Exception:
+                            pass
+                    out['km_done'] = True
+                if rule_due and snap_assets:
+                    # Compute fresh rule quantiles locally without mutating global mid-run
+                    rvol24_v, dh_v, tfs_v, rp_v = [], [], [], []
+                    for _s, _ad in snap_assets.items():
+                        try:
+                            closes = _ad.closes
+                            n = len(closes)
+                            _end = min(n, int(getattr(_ad, 'feat_start', 0)) + int(getattr(_ad, 'train_end', n)))
+                            for ci in range(100, _end, 10):
+                                w = closes[ci-100: ci+1]
+                                rvol24_v.append(float(np.std(np.diff(np.log(np.maximum(w, 1e-12))))))
+                                h20 = float(np.max(_ad.highs[ci-20: ci+1]))
+                                dh_v.append((float(closes[ci]) - h20) / float(closes[ci]))
+                                sigs_20 = [np.sign(closes[ci-k] - closes[ci-k-60]) for k in range(20) if ci-k >= 60]
+                                if len(sigs_20) >= 5:
+                                    tfs_v.append(float(np.std(sigs_20)))
+                                l20 = float(np.min(_ad.lows[ci-20: ci+1]))
+                                rp_v.append((float(closes[ci]) - l20) / (h20 - l20 + 1e-12))
+                        except Exception:
+                            continue
+                    if rvol24_v:
+                        out['rule'] = {
+                            'rvol24': (float(np.quantile(rvol24_v, CFG.RULE_REJECT_RVOL24_PCT)), None),
+                            'dist_high': (None, float(np.quantile(dh_v, CFG.RULE_REJECT_DIST_HIGH_PCT))),
+                            'tf_std': (None, float(np.quantile(tfs_v, CFG.RULE_REJECT_TF_STD_PCT))) if tfs_v else (None, 0.0),
+                            'range_pos': (None, float(np.quantile(rp_v, CFG.RULE_REJECT_RANGE_POS_PCT))),
+                        }
+                        out['rule_done'] = True
+                if km_due and snap_assets:
+                    out['corr'] = precompute_correlations(snap_assets)
+                self.res = out
+            except Exception as e:
+                log.debug(f"[BG-Refresh] job failed: {e}")
+
+        self.th = _th2.Thread(target=_job, daemon=True, name="bg-km-rule-refresh")
+        self.th.start()
+        log.info("🔄 [BG-Refresh] Mid-candle KMeans/Rule refresh started in background")
+
+    def poll(self, corr_cache: Dict) -> None:
+        if self.th is None or self.th.is_alive():
+            return
+        self.th = None
+        out = self.res
+        self.res = None
+        if not out:
+            return
+        if out.get('km_done') and out.get('km'):
+            _LIVE_KM_CACHE.update(out['km'])
+            self.last_km_ts = time.time()
+            log.info(f"[BG-Refresh] Updated KMeans models for {len(out['km'])} symbols")
+        if out.get('rule_done') and out.get('rule'):
+            _RULE_THRESHOLDS.update(out['rule'])
+            self.last_rule_ts = time.time()
+            log.info("[BG-Refresh] Refreshed RuleFilter thresholds")
+        if out.get('corr'):
+            corr_cache.clear()
+            corr_cache.update(out['corr'])
+
+
+_BG_REFRESH = _BackgroundRefresher()
+
+
+def _register_deferred_signal(sym: str, sig, ad, qty: float, leverage: int,
+                               mmr: float, risk_frac: float, opp_snap: Dict,
+                               reason: str) -> None:
+    if not getattr(CFG, 'LIVE_DEFERRED_ENABLED', True):
+        return
+    if sym in _DEFERRED_SIGNALS:
+        return
+    tf_sec = CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 3600
+    max_wait = float(getattr(CFG, 'LIVE_DEFERRED_MAX_AGE_S', 0.0) or 0.0)
+    if max_wait <= 0.0:
+        po_w = float(getattr(CFG, 'PO_MAX_WAIT_S', 0.0) or 0.0)
+        max_wait = min(po_w, 0.5 * tf_sec) if po_w > 0.0 else (0.5 * tf_sec)
+    try:
+        _ts_s = pd.Timestamp(sig.timestamp)
+        if _ts_s.tz is None:
+            _ts_s = _ts_s.tz_localize('UTC')
+        sig_close_ms = int((float(_ts_s.timestamp()) + tf_sec) * 1000)
+    except Exception:
+        sig_close_ms = int(time.time() * 1000)
+    _DEFERRED_SIGNALS[sym] = {
+        'sym': sym, 'sig': sig, 'ad': ad, 'qty': float(qty),
+        'leverage': int(leverage), 'mmr': float(mmr), 'risk_frac': float(risk_frac),
+        'opp_snap': opp_snap, 'reason': str(reason),
+        'created_ts': time.time(), 'expire_ts': time.time() + max(60.0, max_wait),
+        'sig_close_ms': sig_close_ms, 'last_1m_check_ts': 0.0,
+        'lo_since': float(sig.price), 'hi_since': float(sig.price),
+    }
+    log.info(f"[Deferred] {sym} {sig.action} queued (reason={reason}, wait={max_wait:.0f}s)")
+
+
+def _check_deferred_exhausted(exchange, sym: str, drec: Dict, bb: float, ba: float) -> Optional[str]:
+    sig = drec['sig']
+    now = time.time()
+    if now > float(drec['expire_ts']):
+        return 'deferred_expired'
+    if (getattr(CFG, 'LIVE_DEFERRED_CHECK_1M_EXTREMES', True)
+            and (now - float(drec.get('last_1m_check_ts', 0.0))) >= 15.0):
+        drec['last_1m_check_ts'] = now
+        try:
+            candles = _safe_api_call(
+                exchange, 'fetch_ohlcv', sym, '1m',
+                since=int(drec['sig_close_ms']) - 60000, limit=30, weight=1.0, retries=1,
+            )
+            for c in candles or []:
+                if int(c[0]) + 60000 >= int(drec['sig_close_ms']):
+                    drec['hi_since'] = max(float(drec['hi_since']), float(c[2]))
+                    drec['lo_since'] = min(float(drec['lo_since']), float(c[3]))
+        except Exception:
+            pass
+    if bb > 0 and ba > 0:
+        drec['lo_since'] = min(float(drec['lo_since']), bb)
+        drec['hi_since'] = max(float(drec['hi_since']), ba)
+
+    tp_dist = abs(float(sig.tp1) - float(sig.price))
+    miss_frac = float(getattr(CFG, 'LIVE_DEFERRED_MISS_TP_FRAC', 0.45))
+    if sig.action == 'BUY':
+        if float(drec['lo_since']) <= float(sig.sl):
+            return f"pre_entry_sl_breach(lo={drec['lo_since']:.6f}<=sl={sig.sl:.6f})"
+        if tp_dist > 0 and (float(drec['hi_since']) - float(sig.price)) >= miss_frac * tp_dist:
+            return f"missed_train_tp_prox(hi={drec['hi_since']:.6f})"
+    else:
+        if float(drec['hi_since']) >= float(sig.sl):
+            return f"pre_entry_sl_breach(hi={drec['hi_since']:.6f}>=sl={sig.sl:.6f})"
+        if tp_dist > 0 and (float(sig.price) - float(drec['lo_since'])) >= miss_frac * tp_dist:
+            return f"missed_train_tp_prox(lo={drec['lo_since']:.6f})"
+    return None
+
+
+def _process_deferred_signals(exchange, open_pos_live: Dict, assets: Dict,
+                              cap_live: float, peak_cap_live: float,
+                              corr_cache: Dict) -> None:
+    if not getattr(CFG, 'LIVE_DEFERRED_ENABLED', True) or not _DEFERRED_SIGNALS:
+        return
+    for sym in list(_DEFERRED_SIGNALS.keys()):
+        drec = _DEFERRED_SIGNALS[sym]
+        sig = drec['sig']
+        opp_snap = drec.get('opp_snap') or {}
+        if sym in open_pos_live or sym in _PENDING_ORDERS or _is_live_signal_consumed(sym, sig):
+            _DEFERRED_SIGNALS.pop(sym, None)
+            continue
+        _tot_exp = len(open_pos_live) + len(_PENDING_ORDERS)
+        if _tot_exp >= int(CFG.MAX_CONCURRENT_ASSETS):
+            if time.time() > float(drec['expire_ts']):
+                _DEFERRED_SIGNALS.pop(sym, None)
+                _mark_live_signal_consumed(sym, sig)
+                _save_live_consumed_signals()
+                _audit_emit_opp(opp_snap, 'REJECTED', 'deferred_slots_full_expired')
+            continue
+        if any(abs(corr_cache.get((sym, s), 0.0)) > CFG.CORRELATION_THRESHOLD for s in open_pos_live):
+            _DEFERRED_SIGNALS.pop(sym, None)
+            _mark_live_signal_consumed(sym, sig)
+            _save_live_consumed_signals()
+            _audit_emit_opp(opp_snap, 'REJECTED', 'deferred_corr_guard')
+            continue
+        try:
+            ob = _safe_api_call(exchange, 'fetch_order_book', sym, limit=5, weight=2.0, retries=1)
+            bb = float(ob['bids'][0][0])
+            ba = float(ob['asks'][0][0])
+        except Exception:
+            bb, ba = 0.0, 0.0
+        exh_reason = _check_deferred_exhausted(exchange, sym, drec, bb, ba)
+        if exh_reason is not None:
+            _DEFERRED_SIGNALS.pop(sym, None)
+            _mark_live_signal_consumed(sym, sig)
+            _save_live_consumed_signals()
+            _audit_emit_opp(opp_snap, 'REJECTED', exh_reason)
+            log.info(f"[Deferred] {sym} EXHAUSTED ({exh_reason}) — consumed")
+            continue
+        if bb <= 0 or ba <= 0:
+            continue
+        ad = assets.get(sym) or drec.get('ad')
+        side = 'buy' if sig.action == 'BUY' else 'sell'
+        max_clamp = _compute_dynamic_clamp_bps(ad, sig)
+        target = float(sig.price)
+        if ((side == 'buy' and target >= ba and (target - bb) / max(target, 1e-12) * 1e4 > max_clamp)
+                or (side == 'sell' and target <= bb and (ba - target) / max(target, 1e-12) * 1e4 > max_clamp)):
+            continue
+        try:
+            sig._defer_reason = None
+        except Exception:
+            pass
+        _tf_w = CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 3600
+        _t_out = float(int(effective_bars(CFG.FILL_ENTRY_MAX_WAIT_BARS)) * _tf_w)
+        if float(getattr(CFG, 'PO_MAX_WAIT_S', 0)) > 0:
+            _t_out = min(_t_out, float(CFG.PO_MAX_WAIT_S))
+        rec = place_pending_entry(
+            exchange, sym, side, float(drec['qty']), sig,
+            timeout_s=_t_out, leverage=int(drec['leverage']), ad=ad,
+        )
+        if rec is not None:
+            _DEFERRED_SIGNALS.pop(sym, None)
+            _mark_live_signal_consumed(sym, sig)
+            _save_live_consumed_signals()
+            _audit_emit_opp(opp_snap, 'ACCEPTED', '', extra={
+                'qty': float(rec.get('qty', drec['qty'])),
+                'leverage': int(drec['leverage']),
+                'notional_usd': float(rec.get('qty', drec['qty']) * rec.get('price', sig.price)),
+                'dynamic_risk': float(drec['risk_frac']),
+                'mmr': float(drec['mmr']),
+                'order_uid': str(rec.get('order_uid', '')),
+                'exchange_order_id': str(rec.get('order_id', '')),
+                'exec_mode': f"deferred->{rec.get('execution_mode', '')}",
+            })
+            save_pending_orders()
+            log.info(f"✅ [Deferred] {sym} {sig.action} returned to entry band -> order placed!")
+        elif not getattr(sig, '_defer_reason', None):
+            _DEFERRED_SIGNALS.pop(sym, None)
+            _mark_live_signal_consumed(sym, sig)
+            _save_live_consumed_signals()
+            _audit_emit_opp(opp_snap, 'REJECTED', 'deferred_hard_reject')
+
+
 def run_live(cfg, exchange):
     """
     محرك التداول الحي والـ Testnet عالي التردد (HFT):
@@ -20219,6 +21983,7 @@ def run_live(cfg, exchange):
     - يطبق قانون القوة لـ بئر دريخليه (10$ لحماية رأس المال المجهري).
     """
     log.info(f"🔴 [{cfg.mode.upper()}] بدء التشغيل (State Machine v2)")
+    _AUDIT.start(cfg.mode)
     
     # ══ [Analytics] init before live ══
     _analytics_init(cfg.mode, cfg)
@@ -20328,7 +22093,8 @@ def run_live(cfg, exchange):
     log.info(f"  [Watch] Active watched signals: {len(_WATCHED_SIGNALS)}")
 
     # ══ [LiveRev] [REV-FIX v1] startup recovery: stale/legacy watchers, orphan entry orders ══
-    if getattr(CFG, "REVERSAL_CONFIRM_ENABLED", False):
+    if (getattr(CFG, "REVERSAL_CONFIRM_ENABLED", False)
+            or getattr(CFG, "EXHAUSTION_ENTRY_ENABLED", False)):
         try:
             _rev_startup_recover(exchange, open_pos_live)
         except Exception as _e:
@@ -20418,12 +22184,8 @@ def run_live(cfg, exchange):
     # 365 days on 1h ≈ 8760 bars — enough for stable K=11 clustering.
     # Startup cost: ~5–8 minutes for 50 symbols. One-time only.
     _live_history_days = int(getattr(CFG, 'LIVE_HISTORY_DAYS', 365))
-    _strided_live = bool(getattr(CFG, 'STRIDED_4H_ENABLED', True) and cfg.timeframe == "4h")
-    _fetch_tf_live = "1h" if _strided_live else cfg.timeframe
-    if _strided_live:
-        log.info("🔀 [Strided-4H] Live running 4-phase 4h streams on 1h candles (hourly scan!)")
-    cached_data = fetch_all(top_syms, exchange, _fetch_tf_live,
-                        days=_live_history_days,
+    cached_data = fetch_all(top_syms, exchange, cfg.timeframe,
+                        days=int(getattr(CFG, 'LIVE_HISTORY_DAYS', 365)),
                         workers=5)
 
     # [ccxt 4.x FIX] Prefetch leverage tiers for all live symbols
@@ -20438,7 +22200,7 @@ def run_live(cfg, exchange):
     if _missing:
         log.info(f"[State] {len(_missing)} held symbols not in universe — adding")
         top_syms = list(top_syms) + _missing
-        _extra_data = fetch_all(_missing, exchange, _fetch_tf_live, days=_live_history_days, workers=3)
+        _extra_data = fetch_all(_missing, exchange, cfg.timeframe, days=_live_history_days, workers=3)
         cached_data.update(_extra_data)
         log.info(f"[State] Added: {_missing}")
 
@@ -20537,6 +22299,18 @@ def run_live(cfg, exchange):
                     log.warning(f"[ReconcileMeta] failed: {e}")
                 run_live._last_meta_reconcile = time.time()
 
+            # ══ [PHASE-1] Mid-candle background KMeans & RuleFilter refresh ══
+            try:
+                _BG_REFRESH.poll(corr_cache)
+                if 'assets' in dir() and assets:
+                    _BG_REFRESH.maybe_start(
+                        cfg, cached_data, assets,
+                        cap_live if 'cap_live' in dir() else cfg.INITIAL_CAPITAL,
+                        CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 3600,
+                    )
+            except Exception as _bge:
+                log.debug(f"[BG-Refresh] poll failed: {_bge}")
+
             # تحديث دوري لقائمة الأزواج لتجنب جمود السيولة
             # [REV-FIX v2] background refresh + atomic swap (no multi-minute blackout)
             if getattr(CFG, 'REV_UNIV_BACKGROUND', True):
@@ -20563,7 +22337,7 @@ def run_live(cfg, exchange):
                 corr_cache.clear()
 
             try:
-                bal = exchange.fetch_balance()
+                bal = _safe_api_call(exchange, 'fetch_balance', weight=5.0)
                 # ══ [LIVE-CAPITAL] استخدم LIVE_TRADING_CAPITAL إن كان مضبوطاً.
                 _bal_free = float(bal['USDT'].get('free') or 0)
                 _bal_total = float(bal['USDT'].get('total') or 0)
@@ -20617,20 +22391,45 @@ def run_live(cfg, exchange):
             # ══ [LIVE CACHE] track last_closed per symbol ══
             _current_last_closed: Dict[str, int] = {}
 
-            _tf_sec_local = 3600 if _strided_live else (CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 3600)
+            _tf_sec_local = CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 3600
             _smart = getattr(CFG, 'SMART_OHLCV_ENABLED', True)
             _ohlcv_fetched = 0
             _ohlcv_skipped = 0
 
-            # ══ [PHASE 1] Fetch 1h (or main TF) candles when a new bar opens ══
+            # ══ [PERF-FIX] Two-phase: serial OHLCV + parallel process_asset ══
+            # Phase 1 (serial): rate-limited OHLCV fetch + cache lookups.
+            #   The exchange throttles, so parallelizing this adds no value.
+            #   Fast: ~200ms per symbol even on cache miss.
+            # Phase 2 (parallel): process_asset for all cache misses.
+            #   This is 95% of the block (KMeans + kernels). sklearn KMeans
+            #   releases the GIL → 3-4x speedup with 4 workers.
+            _to_retrain = []
             _need_fetch_syms = []
             for sym in top_syms:
                 if sym not in cached_data: continue
                 if _smart and not _needs_ohlcv_refresh(cached_data[sym], _tf_sec_local):
                     _ohlcv_skipped += 1
+                    _lc_ts = _last_closed_bar_ts(cached_data[sym], _tf_sec_local)
+                    _current_last_closed[sym] = _lc_ts
+                    ad = _live_cache_get(sym, cfg.timeframe, _lc_ts)
+                    if ad is not None:
+                        assets[sym] = ad
+                        continue
+                    if _degenerate_get(sym, cfg.timeframe, _lc_ts):
+                        continue
+                    if _degenerate_banned(sym):
+                        continue
+                    _min_bars = int(getattr(CFG, 'LIVE_MIN_BARS_FOR_PROCESS', 2000))
+                    if len(cached_data[sym]) < _min_bars:
+                        log.debug(f"[Warmup] {sym} has "
+                                  f"{len(cached_data[sym])} bars "
+                                  f"(< {_min_bars}) — skip")
+                        continue
+                    _to_retrain.append((sym, _lc_ts))
                 else:
                     _need_fetch_syms.append(sym)
 
+            # ══ [PHASE 1] Parallel OHLCV fetch on candle-close cycles ══
             if _need_fetch_syms:
                 _t_oh = time.time()
                 _fetched_map = {}
@@ -20643,7 +22442,7 @@ def run_live(cfg, exchange):
                 def _fetch_sym_ohlcv(_s):
                     try:
                         _nc = _live_fetch_candles(
-                            exchange, _s, _fetch_tf_live, cached_data[_s], _tf_sec_local
+                            exchange, _s, cfg.timeframe, cached_data[_s], _tf_sec_local
                         )
                         return (_s, _nc, None)
                     except Exception as _fe:
@@ -20659,8 +22458,8 @@ def run_live(cfg, exchange):
                         _fetched_map[_r[0]] = (_r[1], _r[2])
 
                 _defer_heal = (len(_need_fetch_syms) > 10)
-                _keep_base = int(getattr(CFG, 'LIVE_TAIL_BARS', 8000))
-                _keep = max(_keep_base * 4, _live_history_days * 24 + 48) if _strided_live else _keep_base
+                _keep = int(getattr(CFG, 'LIVE_TAIL_BARS', 8000))
+                _min_bars = int(getattr(CFG, 'LIVE_MIN_BARS_FOR_PROCESS', 2000))
                 for sym in _need_fetch_syms:
                     new_candles, _ferr = _fetched_map.get(sym, (None, None))
                     if _ferr is not None or not new_candles:
@@ -20678,56 +22477,32 @@ def run_live(cfg, exchange):
                         ].sort_index().tail(_keep))
                         if not _defer_heal:
                             cached_data[sym] = _live_heal_gaps(
-                                exchange, sym, _fetch_tf_live, cached_data[sym], _tf_sec_local)
+                                exchange, sym, cfg.timeframe, cached_data[sym], _tf_sec_local)
+
+                        _lc_ts = _last_closed_bar_ts(cached_data[sym], _tf_sec_local)
+                        _current_last_closed[sym] = _lc_ts
+
+                        ad = _live_cache_get(sym, cfg.timeframe, _lc_ts)
+                        if ad is not None:
+                            assets[sym] = ad
+                            continue
+                        if _degenerate_get(sym, cfg.timeframe, _lc_ts):
+                            continue
+                        if _degenerate_banned(sym):
+                            log.debug(f"[Degenerate-Ban] {sym} skipped "
+                                      f"(streak={_DEGENERATE_STREAK.get(sym, 0)})")
+                            continue
+                        if len(cached_data[sym]) < _min_bars:
+                            log.debug(f"[Warmup] {sym} has "
+                                      f"{len(cached_data[sym])} bars "
+                                      f"(< {_min_bars}) — skip")
+                            continue
+                        _to_retrain.append((sym, _lc_ts))
                     except Exception as e:
                         log.warning(f"فشل التحديث اللحظي لـ {sym}: {e}")
                 if len(_need_fetch_syms) > 5:
                     log.info(f"[ParallelOHLCV] {_ohlcv_fetched}/{len(_need_fetch_syms)} "
                              f"fetched in {time.time()-_t_oh:.2f}s (workers={_oh_workers})")
-
-            # ══ [STRIDED-4H] Determine active phase & phases needed by open positions ══
-            if _strided_live:
-                _active_phase = _strided_active_phase(cached_data)
-                _phases_needed = [_active_phase]
-                if loop_iter == 1:
-                    _phases_needed = [0, 1, 2, 3]
-                else:
-                    for _p_op in open_pos_live.values():
-                        _oph = int(_p_op.get('_phase', 0) or 0)
-                        if _oph not in _phases_needed:
-                            _phases_needed.append(_oph)
-            else:
-                _active_phase = 0
-                _phases_needed = [0]
-
-            _min_bars = int(getattr(CFG, 'LIVE_MIN_BARS_FOR_PROCESS', 2000))
-            _to_retrain = []
-            _df_retrain_map = {}
-
-            for _ph in _phases_needed:
-                _tf_key = f"4h_p{_ph}" if _strided_live else cfg.timeframe
-                for sym in top_syms:
-                    if sym not in cached_data:
-                        continue
-                    _df_src = (
-                        _resample_1h_to_strided_4h(cached_data[sym], _ph, is_live=True)
-                        if _strided_live else cached_data[sym]
-                    )
-                    if _df_src is None or len(_df_src) < _min_bars:
-                        continue
-                    _lc_ts = _last_closed_bar_ts(_df_src, 14400 if _strided_live else _tf_sec_local)
-                    if _ph == _active_phase:
-                        _current_last_closed[sym] = _lc_ts
-                    ad = _live_cache_get(sym, _tf_key, _lc_ts)
-                    if ad is not None:
-                        _LV_ASSETS_BY_PHASE[_ph][sym] = ad
-                        if _ph == _active_phase:
-                            assets[sym] = ad
-                        continue
-                    if _degenerate_get(sym, _tf_key, _lc_ts) or _degenerate_banned(sym):
-                        continue
-                    _to_retrain.append((sym, _ph, _tf_key, _lc_ts))
-                    _df_retrain_map[(sym, _ph)] = _df_src
 
             # ══ [PHASE 2] Parallel retrain with KMeans model reuse ══
             if _to_retrain:
@@ -20741,80 +22516,98 @@ def run_live(cfg, exchange):
                 _km_ttl = float(getattr(CFG, 'LIVE_KM_CACHE_HOURS', 12.0)) * 3600.0
                 _now_km = time.time()
                 _km_snap = {}
-                for _s, _ph, _, _ in _to_retrain:
-                    _ke = _LIVE_KM_CACHE.get((_s, _ph))
+                for _s, _ in _to_retrain:
+                    _ke = _LIVE_KM_CACHE.get(_s)
                     if _ke is not None and (_now_km - float(_ke.get('ts', 0.0))) < _km_ttl:
-                        _km_snap[(_s, _ph)] = _ke.get('km')
+                        _km_snap[_s] = _ke.get('km')
 
                 def _run_retrain_one(_sym, _df_s, _km_cached):
+                    _used_cached = False
                     if _km_cached is not None:
-                        _ad = process_asset(_sym, _df_s, km_ext=_km_cached, current_capital=cap_live)
+                        _ad = process_asset(
+                            _sym, _df_s,
+                            km_ext=_km_cached,
+                            current_capital=cap_live,
+                        )
                         if _ad is not None:
-                            return _ad, True
-                    _ad = process_asset(_sym, _df_s, current_capital=cap_live)
+                            _used_cached = True
+                            return _ad, _used_cached
+                    _ad = process_asset(
+                        _sym, _df_s,
+                        current_capital=cap_live,
+                    )
                     return _ad, False
 
                 if _n_w > 1:
                     _t_rt = time.time()
-                    def _do_retrain(_sym, _ph, _tf_k, _lc_ts):
+                    _cache_snap = {s: cached_data[s] for s, _ in _to_retrain}
+
+                    def _do_retrain(_sym, _lc_ts):
                         try:
                             _ad, _used_c = _run_retrain_one(
-                                _sym, _df_retrain_map[(_sym, _ph)], _km_snap.get((_sym, _ph))
+                                _sym, _cache_snap[_sym], _km_snap.get(_sym)
                             )
-                            return (_sym, _ph, _tf_k, _lc_ts, _ad, _used_c, None)
+                            return (_sym, _lc_ts, _ad, _used_c, None)
                         except Exception as _e:
-                            return (_sym, _ph, _tf_k, _lc_ts, None, False, str(_e))
+                            return (_sym, _lc_ts, None, False, str(_e))
 
-                    log.info(f"[ParallelRetrain] {len(_to_retrain)} jobs "
-                             f"(phase={_active_phase}), {_n_w} workers (km_cached={len(_km_snap)})")
+                    log.info(f"[ParallelRetrain] {len(_to_retrain)} "
+                             f"symbols, {_n_w} workers (km_cached={len(_km_snap)})")
                     with ThreadPoolExecutor(max_workers=_n_w) as _ex:
-                        _futs = [_ex.submit(_do_retrain, s, ph, tk, lc)
-                                 for s, ph, tk, lc in _to_retrain]
+                        _futs = [_ex.submit(_do_retrain, s, lc)
+                                 for s, lc in _to_retrain]
                         for _f in as_completed(_futs):
-                            _live_keepalive(exchange, open_pos_live, assets, cap_live, corr_cache)
+                            _live_keepalive(exchange, open_pos_live, assets,
+                                            cap_live, corr_cache)
                             try:
-                                _sym, _ph, _tf_k, _lc_ts, _ad, _used_c, _err = _f.result()
+                                _sym, _lc_ts, _ad, _used_c, _err = _f.result()
                             except Exception as _e:
-                                log.warning(f"[ParallelRetrain] future failed: {_e}")
+                                log.warning(
+                                    f"[ParallelRetrain] future failed: {_e}")
                                 continue
                             if _err:
-                                log.warning(f"[ParallelRetrain] {_sym} p{_ph}: {_err}")
+                                log.warning(
+                                    f"[ParallelRetrain] {_sym}: {_err}")
                                 continue
                             if _ad is not None:
-                                _live_cache_put(_sym, _tf_k, _lc_ts, _ad)
+                                _live_cache_put(_sym, cfg.timeframe,
+                                                _lc_ts, _ad)
                                 if not _used_c and getattr(_ad, 'km', None) is not None:
-                                    _LIVE_KM_CACHE[(_sym, _ph)] = {
-                                        'km': _ad.km, 'k': int(_ad.dynamic_k), 'ts': time.time(),
+                                    _LIVE_KM_CACHE[_sym] = {
+                                        'km': _ad.km,
+                                        'k': int(_ad.dynamic_k),
+                                        'ts': time.time(),
                                     }
                                 _DEGENERATE_STREAK.pop(_sym, None)
-                                _LV_ASSETS_BY_PHASE[_ph][_sym] = _ad
-                                if _ph == _active_phase:
-                                    assets[_sym] = _ad
+                                assets[_sym] = _ad
                             else:
-                                _degenerate_put(_sym, _tf_k, _lc_ts)
+                                _degenerate_put(_sym, cfg.timeframe, _lc_ts)
                     _el = time.time() - _t_rt
-                    log.info(f"[ParallelRetrain] done in {_el:.1f}s")
+                    log.info(f"[ParallelRetrain] done in {_el:.1f}s "
+                             f"({_el/max(len(_to_retrain),1):.2f}s/sym)")
                 else:
-                    for _sym, _ph, _tf_k, _lc_ts in _to_retrain:
-                        _live_keepalive(exchange, open_pos_live, assets, cap_live, corr_cache)
+                    for _sym, _lc_ts in _to_retrain:
+                        _live_keepalive(exchange, open_pos_live, assets,
+                                        cap_live, corr_cache)
                         try:
                             _ad, _used_c = _run_retrain_one(
-                                _sym, _df_retrain_map[(_sym, _ph)], _km_snap.get((_sym, _ph))
+                                _sym, cached_data[_sym], _km_snap.get(_sym)
                             )
                             if _ad is not None:
-                                _live_cache_put(_sym, _tf_k, _lc_ts, _ad)
+                                _live_cache_put(_sym, cfg.timeframe,
+                                                _lc_ts, _ad)
                                 if not _used_c and getattr(_ad, 'km', None) is not None:
-                                    _LIVE_KM_CACHE[(_sym, _ph)] = {
-                                        'km': _ad.km, 'k': int(_ad.dynamic_k), 'ts': time.time(),
+                                    _LIVE_KM_CACHE[_sym] = {
+                                        'km': _ad.km,
+                                        'k': int(_ad.dynamic_k),
+                                        'ts': time.time(),
                                     }
                                 _DEGENERATE_STREAK.pop(_sym, None)
-                                _LV_ASSETS_BY_PHASE[_ph][_sym] = _ad
-                                if _ph == _active_phase:
-                                    assets[_sym] = _ad
+                                assets[_sym] = _ad
                             else:
-                                _degenerate_put(_sym, _tf_k, _lc_ts)
+                                _degenerate_put(_sym, cfg.timeframe, _lc_ts)
                         except Exception as _e:
-                            log.warning(f"فشل retrain {_sym} p{_ph}: {_e}")
+                            log.warning(f"فشل retrain {_sym}: {_e}")
 
             # ══ [DIAG] Loudly report when assets ends up empty ══
             # Helps debug the "pool too small" cascade in one line.
@@ -20842,7 +22635,7 @@ def run_live(cfg, exchange):
                     )
 
             # ══ [LIVE CACHE] prune stale + report stats ══
-            if _current_last_closed and not _strided_live:
+            if _current_last_closed:
                 _removed = _live_cache_prune_stale(_current_last_closed)
                 if _removed > 0:
                     log.debug(f"[LiveCache] pruned {_removed} stale entries")
@@ -20906,9 +22699,7 @@ def run_live(cfg, exchange):
                 # ══ [MON-FALLBACK] Monitor even if `ad` unavailable ══
                 # Physics-based exits (Apex, Topo-Div) require `ad`.
                 # SL/TP/Liq/MaxHold/Trailing work without it (ticker only).
-                _pos_ph_l = int(pos.get('_phase', 0) or 0)
-                ad = (_LV_ASSETS_BY_PHASE.get(_pos_ph_l, {}).get(sym)
-                      if _strided_live else assets.get(sym)) or assets.get(sym)
+                ad = assets.get(sym)
 
                 # ══ [LAYER 4] Always prefer live ticker for SL/TP/Liq ══
                 # ad.closes[-1] is only refreshed when a new bar opens.
@@ -20918,9 +22709,11 @@ def run_live(cfg, exchange):
                 _live_src = "none"
                 if getattr(CFG, 'LIVE_PRICE_ENABLED', True):
                     try:
-                        _tk = exchange.fetch_ticker(sym)
-                        _rate_record(float(getattr(CFG,
-                            'LIVE_PRICE_RATE_WEIGHT', 2.0)))
+                        _tk = _safe_api_call(
+                            exchange, 'fetch_ticker', sym,
+                            weight=float(getattr(CFG, 'LIVE_PRICE_RATE_WEIGHT', 2.0)),
+                            retries=1,
+                        )
                         _p = float(_tk.get('last') or 0)
                         if _p > 0:
                             price = _p
@@ -21475,26 +23268,52 @@ def run_live(cfg, exchange):
                 try:
                     s = 'sell' if pos['action'] == 'BUY' else 'buy'
 
-                    # [APEX-PARITY] Apex/Topo-Div urgent when enabled
+                    # [APEX & MAXHOLD PARITY] Marketable exits when enabled
                     _apex_urgent_lv = bool(getattr(
                         CFG, 'PO_EXIT_APEX_URGENT', True))
+                    _maxhold_urgent_lv = bool(getattr(
+                        CFG, 'PO_EXIT_MAXHOLD_URGENT', True))
                     _urgent = (
                         'Emergency' in rsn
                         or 'Hard TP' in rsn
-                        or 'BEEsc-breakeven' in rsn   # ← NEW
+                        or 'BEEsc-breakeven' in rsn
                         or 'LiqProximity' in rsn
                         or (_apex_urgent_lv and (
                             ('Apex' in rsn) or ('Topo-Div' in rsn)))
+                        or (_maxhold_urgent_lv and ('MaxHold' in rsn))
                     )
 
                     _exit_ok = False
                     exec_price = 0.0
                     exit_reason = ""
 
-                    if 'Emergency LiqProximity' in rsn:
+                    _exit_caps = _get_symbol_order_caps(exchange, sym, price, is_market_like=True)
+                    _exit_need_slice = bool(
+                        getattr(CFG, 'SLICER_ENABLED', True)
+                        and (float(pos.get('qty') or 0.0) > _exit_caps['max_qty']
+                             or float(pos.get('qty') or 0.0) * price > float(getattr(CFG, 'SLICER_MAX_CHUNK_USD', 25000.0)))
+                    )
+                    if _exit_need_slice:
+                        _apex_fb_s = bool(getattr(CFG, 'PO_EXIT_APEX_MARKET_FALLBACK', True)) and (('Apex' in rsn) or ('Topo-Div' in rsn))
+                        _mh_fb_s = bool(getattr(CFG, 'PO_EXIT_MAXHOLD_MARKET_FALLBACK', True)) and ('MaxHold' in rsn)
+                        _sl_fb_s = bool(getattr(CFG, 'PO_EXIT_FALLBACK_MARKET', True)) and ('Emergency' in rsn)
+                        _cross_s = bool(_urgent and getattr(CFG, 'PO_EXIT_URGENT_CROSS_SPREAD', True))
+                        _wait_s = int(getattr(CFG, 'PO_EXIT_URGENT_WAIT_S', 4)) if _urgent else int(CFG.PO_EXIT_MAX_WAIT_S)
+                        result = _execute_sliced_exit(
+                            exchange, sym, s, float(pos['qty']), pos, rsn,
+                            allow_market_fallback=(_apex_fb_s or _mh_fb_s or _sl_fb_s or ('LiqProximity' in rsn)),
+                            cross_spread=_cross_s, max_wait_s=_wait_s,
+                        )
+                        if result.get('filled_qty') and result['filled_qty'] > 0:
+                            exec_price = float(result['avg_price'])
+                            exit_reason = f"{rsn} ({result['reason']})"
+                            _exit_ok = True
+                        else:
+                            log.warning(f"⚠️ [Slicer-Exit] {sym} no fill ({result.get('reason')}) — staying open")
+                            continue
+                    elif 'Emergency LiqProximity' in rsn:
                         # Absolute last resort — market (Liq is imminent)
                         try:
-                            # reduceOnly ensures no reverse-position risk
                             o = exchange.create_order(
                                 sym, 'market', s, pos['qty'], None,
                                 params={'reduceOnly': True},
@@ -21513,11 +23332,15 @@ def run_live(cfg, exchange):
                             if _urgent
                             else int(CFG.PO_EXIT_MAX_WAIT_S)
                         )
-                        # [APEX-PARITY + SL-SAFETY] Market fallback for Apex/Topo-Div & Emergency SL
                         _apex_fallback = (
                             bool(getattr(CFG,
                                 'PO_EXIT_APEX_MARKET_FALLBACK', True))
                             and (('Apex' in rsn) or ('Topo-Div' in rsn))
+                        )
+                        _maxhold_fallback = (
+                            bool(getattr(CFG,
+                                'PO_EXIT_MAXHOLD_MARKET_FALLBACK', True))
+                            and ('MaxHold' in rsn)
                         )
                         _sl_fallback = (
                             bool(getattr(CFG, 'PO_EXIT_FALLBACK_MARKET', True))
@@ -21526,19 +23349,37 @@ def run_live(cfg, exchange):
                         result = execute_post_only(
                             exchange, sym, s, pos['qty'],
                             max_wait_s=_wait,
-                            fallback_market=(_apex_fallback or _sl_fallback),
+                            fallback_market=(_apex_fallback or _maxhold_fallback or _sl_fallback),
                             cross_spread=_cross,
                             reduce_only=True,
                         )
 
                         if not result['filled_qty'] or result['filled_qty'] <= 0:
-                            log.warning(
-                                f"⚠️ [Exit] {sym} no fill "
-                                f"({result['reason']}) — position stays, "
-                                f"protective orders INTACT on exchange"
-                            )
-                            # NO cancel. NO restore. Orders were never touched.
-                            continue
+                            if 'Emergency SL' in rsn:
+                                pos['_sl_unfilled_cnt'] = int(pos.get('_sl_unfilled_cnt', 0)) + 1
+                                if pos['_sl_unfilled_cnt'] >= 2:
+                                    log.critical(
+                                        f"🚨 [SL-Gap-Escalation] {sym} unfilled twice — "
+                                        f"forcing market close"
+                                    )
+                                    try:
+                                        _o_em = exchange.create_order(
+                                            sym, 'market', s, pos['qty'], None,
+                                            params={'reduceOnly': True},
+                                        )
+                                        _v_em = verify_fill(exchange, _o_em['id'], sym, timeout_s=2.0)
+                                        exec_price = _v_em['avg_price'] if _v_em and _v_em['filled'] else price
+                                        exit_reason = f"{rsn} (gap_market_escalation)"
+                                        _exit_ok = True
+                                    except Exception as _em_e:
+                                        log.error(f"[SL-Gap-Escalation] {sym} failed: {_em_e}")
+                            if not _exit_ok:
+                                log.warning(
+                                    f"⚠️ [Exit] {sym} no fill "
+                                    f"({result['reason']}) — position stays, "
+                                    f"protective orders INTACT on exchange"
+                                )
+                                continue
                         exec_price = result['avg_price']
                         exit_reason = f"{rsn} ({result['reason']})"
                         _exit_ok = True
@@ -21597,6 +23438,13 @@ def run_live(cfg, exchange):
                     except Exception as _me:
                         log.debug(f"[MFAL] record failed: {_me}")
 
+                    _audit_emit_order(
+                        _AUDIT.new_order_uid(sym, 'EXIT'), pos.get('opp_id', ''), sym,
+                        'EXIT', 'FILLED', side=s, exec_mode=('market' if 'market' in exit_reason else 'marketable_or_limit'),
+                        requested_qty=float(pos.get('qty') or 0.0), filled_qty=float(pos.get('qty') or 0.0),
+                        avg_fill_price=float(exec_price or 0.0), net_pnl=float(_net_pnl_lg),
+                        exit_reason=str(exit_reason),
+                    )
                     del open_pos_live[sym]
                     last_exit_time[sym] = time.time()
                     _LV_LAST_EXIT[sym] = last_exit_time[sym]
@@ -21613,13 +23461,9 @@ def run_live(cfg, exchange):
                     and 'assets' in dir()
                     and assets):
                 try:
-                    _opp_sigs = []
-                    _opp_phs = ({int(p.get('_phase', 0) or 0) for p in open_pos_live.values()}
-                                if _strided_live else {0})
-                    for _oph in _opp_phs:
-                        _oa = _LV_ASSETS_BY_PHASE.get(_oph, {}) if _strided_live else assets
-                        if _oa:
-                            _opp_sigs.extend(deduplicate_signals(build_signals(_oa, mode=cfg.mode)))
+                    _opp_sigs = deduplicate_signals(
+                        build_signals(assets, mode=cfg.mode)
+                    )
                     for _sig_o in _opp_sigs:
                         if _sig_o.symbol not in open_pos_live:
                             continue
@@ -21642,13 +23486,9 @@ def run_live(cfg, exchange):
                     and 'assets' in dir()
                     and assets):
                 try:
-                    _be_opp_sigs = []
-                    _be_phs = ({int(p.get('_phase', 0) or 0) for p in open_pos_live.values()}
-                               if _strided_live else {0})
-                    for _bph in _be_phs:
-                        _ba = _LV_ASSETS_BY_PHASE.get(_bph, {}) if _strided_live else assets
-                        if _ba:
-                            _be_opp_sigs.extend(deduplicate_signals(build_signals(_ba, mode=cfg.mode)))
+                    _be_opp_sigs = deduplicate_signals(
+                        build_signals(assets, mode=cfg.mode)
+                    )
                     for _sig_be in _be_opp_sigs:
                         _be_sym = _sig_be.symbol
                         if _be_sym not in open_pos_live:
@@ -21789,8 +23629,7 @@ def run_live(cfg, exchange):
                         if _ep_i > _max_bar_ep:
                             _max_bar_ep = _ep_i
                 if _max_bar_ep > 0:
-                    _latest_bar_key = (f"__BAR__|p{_active_phase}|{_max_bar_ep}"
-                                       if _strided_live else f"__BAR__|{_max_bar_ep}")
+                    _latest_bar_key = f"__BAR__|{_max_bar_ep}"
             except Exception:
                 _latest_bar_key = None
 
@@ -21804,24 +23643,45 @@ def run_live(cfg, exchange):
                     _LIVE_CONSUMED_SIGNALS[_latest_bar_key] = time.time()
                     _save_live_consumed_signals()
 
+            try:
+                _process_deferred_signals(
+                    exchange, open_pos_live, assets,
+                    cap_live if 'cap_live' in dir() else cfg.INITIAL_CAPITAL,
+                    peak_cap_live, corr_cache,
+                )
+            except Exception as _def_e:
+                log.debug(f"[Deferred] process error: {_def_e}")
+
             if (len(open_pos_live) < effective_max
-                    or getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False)):
+                    or getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False)
+                    or getattr(CFG, 'EXHAUSTION_ENTRY_ENABLED', False)):
                 # توليد الإشارة يمرر وضعية التداول اللحظية لكسر وهم الزمن
                 # [Filter] إعادة التعيين في كل دورة live (عدّاد دوري)
                 _filter_reset_stats()
                 sigs = deduplicate_signals(build_signals(assets, mode=cfg.mode))
-                for _sg_ph in sigs:
-                    _sg_ph.phase = int(_active_phase)
+                _opp_snaps = {}
+                for _sg_a in sigs:
+                    _opp_snaps[id(_sg_a)] = _audit_build_opp_snapshot(_sg_a, assets.get(_sg_a.symbol))
 
                 # ══ [Rule Filter — Live] ══
                 if CFG.RULE_FILTER_ENABLED:
                     if not _RULE_THRESHOLDS:
                         compute_rule_thresholds(assets)
+                    _before_rf = list(sigs)
                     sigs = filter_signals_rules(sigs, assets)
+                    _kept_rf = {id(x) for x in sigs}
+                    for _sg_rf in _before_rf:
+                        if id(_sg_rf) not in _kept_rf:
+                            _audit_emit_opp(_opp_snaps.get(id(_sg_rf)), 'REJECTED', 'rule_filter')
 
                 # ══ [ML Filter — Live] ══
                 if CFG.ML_FILTER_ENABLED:
+                    _before_ml = list(sigs)
                     sigs = filter_signals_ml_live(sigs, assets)
+                    _kept_ml = {id(x) for x in sigs}
+                    for _sg_ml in _before_ml:
+                        if id(_sg_ml) not in _kept_ml:
+                            _audit_emit_opp(_opp_snaps.get(id(_sg_ml)), 'REJECTED', 'ml_filter')
                     log_ml_live_stats()
 
                 # ══ [OppTP] Adapt open positions' TP to opposite signals ══
@@ -21913,9 +23773,12 @@ def run_live(cfg, exchange):
                 if _bar_already_done:
                     _ordered_sigs = []
 
-                for sig in _ordered_sigs:
+                for _sig_idx_l, sig in enumerate(_ordered_sigs):
                     sym = sig.symbol
-                    if sym in open_pos_live: continue
+                    _op_s = _opp_snaps.get(id(sig)) or _audit_build_opp_snapshot(sig, assets.get(sym))
+                    if sym in open_pos_live:
+                        _audit_emit_opp(_op_s, 'REJECTED', 'already_open')
+                        continue
                     if _is_live_signal_consumed(sym, sig):
                         continue
 
@@ -21939,27 +23802,27 @@ def run_live(cfg, exchange):
                         if _sig_age_s > _max_age_s:
                             _mark_live_signal_consumed(sym, sig)
                             _save_live_consumed_signals()
+                            _audit_emit_opp(_op_s, 'REJECTED', f'stale({_sig_age_s:.0f}s>{_max_age_s:.0f}s)')
                             log.info(f"[Parity] {sym} {sig.action} stale "
                                      f"({_sig_age_s:.0f}s > {_max_age_s:.0f}s) — skipped")
                             continue
                     except Exception:
                         pass
 
-                    # ══ [EARLY-SKIP] قبل أي حساب فيزيائي ══
                     if sym in _WATCHED_SIGNALS:
-                        log.debug(f"[Watch] {sym} already watched — skip")
                         continue
                     if sym in _PENDING_ORDERS:
-                        log.debug(f"[Pending] {sym} already has active "
-                                  f"pending — skip signal")
+                        _audit_emit_opp(_op_s, 'REJECTED', 'pending_exists')
                         continue
 
-                    # احتساب التعرّض الإجمالي (مراكز + معلّقات + مُراقَبة)
                     _total_exposure = (len(open_pos_live)
                                        + len(_PENDING_ORDERS)
                                        + len(_WATCHED_SIGNALS))
                     if (_total_exposure >= int(cfg.MAX_CONCURRENT_ASSETS)
                             and not getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False)):
+                        for _rem_sig in _ordered_sigs[_sig_idx_l:]:
+                            _rem_snap = _opp_snaps.get(id(_rem_sig)) or _audit_build_opp_snapshot(_rem_sig, assets.get(_rem_sig.symbol))
+                            _audit_emit_opp(_rem_snap, 'REJECTED', f'exposure_cap({_total_exposure}/{cfg.MAX_CONCURRENT_ASSETS})')
                         if getattr(CFG, 'LIVE_SINGLE_PASS_PER_BAR', True):
                             for _rem_sig in _ordered_sigs:
                                 if not _is_live_signal_consumed(_rem_sig.symbol, _rem_sig):
@@ -21977,27 +23840,25 @@ def run_live(cfg, exchange):
                     if CFG.REENTRY_COOLDOWN_ENABLED:
                         _last_t = max(last_exit_time.get(sym, -1e18), _LV_LAST_EXIT.get(sym, -1e18))
                         _tf_sec_cd = CFG.TF_SECONDS if CFG.TF_SECONDS > 0 else 3600
-                        if _strided_live and float(getattr(CFG, 'STRIDED_4H_COOLDOWN_HOURS', 0.0) or 0.0) > 0.0:
-                            _cd_secs = float(CFG.STRIDED_4H_COOLDOWN_HOURS) * 3600.0
-                        else:
-                            _cd_secs = CFG.REENTRY_COOLDOWN_BARS * _tf_sec_cd
+                        _cd_secs = CFG.REENTRY_COOLDOWN_BARS * _tf_sec_cd
                         _elapsed = time.time() - _last_t
                         if _elapsed < _cd_secs:
+                            _audit_emit_opp(_op_s, 'REJECTED', f'cooldown({_elapsed:.0f}s<{_cd_secs}s)')
                             log.debug(f"[Cooldown] {sym} blocked "
                                       f"({_elapsed:.0f}s < {_cd_secs}s)")
                             continue
-                    
+
                     # ══ [SAFETY] Adaptive correlation threshold ══
                     n_open = len(open_pos_live)
-                    # أكثر مراكز → عتبة ارتباط أصرم
                     corr_thresh = cfg.CORRELATION_THRESHOLD * (
                         (0.85 ** n_open) if getattr(CFG, 'LIVE_ADAPTIVE_CORR', False) else 1.0)
                     if any(abs(corr_cache.get((sym, s), 0.0)) > corr_thresh
                            for s in open_pos_live):
+                        _audit_emit_opp(_op_s, 'REJECTED', f'corr_guard(thr={corr_thresh:.2f})')
                         log.debug(f"[CorrGuard] {sym} rejected "
                                   f"(threshold={corr_thresh:.3f})")
                         continue
-                        
+
                     ad = assets[sym]
 
                     # ══ [PARITY-PATCH v1] Direction/momentum drift guard ══
@@ -22010,20 +23871,35 @@ def run_live(cfg, exchange):
                         if not _sv_ok:
                             _mark_live_signal_consumed(sym, sig)
                             _save_live_consumed_signals()
+                            _audit_emit_opp(_op_s, 'REJECTED', f'drift({_sv_rsn})')
                             log.info(f"[Parity] {sym} {sig.action} drifted: {_sv_rsn}")
                             continue
 
                     _lv_clip_sl(sig, sym)
-                    lmt = sig.price 
+                    lmt = sig.price
                     delta = abs(lmt - sig.sl)
-                    if delta < 1e-8: continue
-                    if cap_live <= cfg.CAPITAL_FLOOR + 0.1: continue
+                    if delta < 1e-8:
+                        _audit_emit_opp(_op_s, 'REJECTED', 'zero_sl_delta')
+                        continue
+                    if cap_live <= cfg.CAPITAL_FLOOR + 0.1:
+                        _audit_emit_opp(_op_s, 'REJECTED', 'capital_floor')
+                        continue
 
                     # ══ [SR FILTER — Live] ══
                     _live_ci = max(0, len(ad.closes) - 2)
                     _sr_ok, _sr_reason = _sr_filter_check(sig, ad, _live_ci)
                     if not _sr_ok:
+                        _audit_emit_opp(_op_s, 'REJECTED', f'sr_filter({_sr_reason})')
                         log.info(f"[SR] {sym} rejected: {_sr_reason}")
+                        continue
+
+                    # ══ [PHASE-2] Live Funding Rate Guard ══
+                    _fg_ok, _fg_rate, _fg_rsn = _check_funding_guard(exchange, sym, sig.action)
+                    if _fg_rate is not None:
+                        _op_s['funding_rate'] = float(_fg_rate)
+                    if not _fg_ok:
+                        _audit_emit_opp(_op_s, 'REJECTED', _fg_rsn)
+                        log.info(f"[FundingGuard] {sym} {sig.action} rejected: {_fg_rsn}")
                         continue
                     
                     # ══ [SAFETY] Drawdown-aware risk reduction ══
@@ -22057,6 +23933,7 @@ def run_live(cfg, exchange):
 
                     risk_frac = compute_portfolio_risk_frac(sig, cap_live, _open_for_budget, CFG)
                     if risk_frac <= 0.0:
+                        _audit_emit_opp(_op_s, 'REJECTED', 'no_heat_budget')
                         log.debug(f"[Budget] {sym} skipped: no heat budget")
                         continue
 
@@ -22120,15 +23997,18 @@ def run_live(cfg, exchange):
                         cfg=cfg,
                     )
 
-                    # ══ [LIQ-CAP] Cap leverage so SL is safely inside Liq ══
+                    # ══ [LIQ-CAP] Cap leverage using true bracket MMR for target notional ══
                     _mmr_sig = None
                     if getattr(CFG, 'LIQ_ENABLED', True):
-                        _mmr_sig = _get_mmr_for_symbol(exchange, sym)
-                        # Keep this in sync with SL_WIDEN_MULT so LevCap
-                        # accounts for the wider actual SL.
-                        _sl_frac_max = float(getattr(CFG, 'MAX_SL_FRAC', 0.015)) * float(
-                            getattr(CFG, 'SL_WIDEN_MULT', 1.0)
-                        )
+                        _est_not_lv = min(qty_risk_based * lmt, cap_live * dynamic_leverage)
+                        _mmr_sig, _br_max_lev = _get_tiered_mmr_for_notional(exchange, sym, _est_not_lv)
+                        if _br_max_lev is not None and dynamic_leverage > int(_br_max_lev):
+                            log.info(
+                                f"[TierCap] {sym} bracket maxLev={_br_max_lev}x at "
+                                f"${_est_not_lv:,.0f} (MMR={_mmr_sig*100:.3f}%)"
+                            )
+                            dynamic_leverage = max(int(cfg.LEVERAGE_MIN), int(_br_max_lev))
+                        _sl_frac_max = delta / max(float(lmt), 1e-12)
                         _lev_by_liq = compute_max_leverage_by_liq(
                             sl_frac_max=_sl_frac_max,
                             mmr=_mmr_sig,
@@ -22146,6 +24026,7 @@ def run_live(cfg, exchange):
                             )
 
                     if dynamic_leverage < int(cfg.LEVERAGE_MIN):
+                        _audit_emit_opp(_op_s, 'REJECTED', f'lev_cap({dynamic_leverage}x<{cfg.LEVERAGE_MIN}x)')
                         log.info(
                             f"[LevCap] {sym} leverage {dynamic_leverage}x "
                             f"< LEVERAGE_MIN={cfg.LEVERAGE_MIN}x — skip signal"
@@ -22153,15 +24034,42 @@ def run_live(cfg, exchange):
                         continue
 
                     max_notional = min(cap_live, float(_LV_STATE.get('free', cap_live))) * dynamic_leverage
-                    qty_leverage_based = max_notional / lmt
+                    _eff_min_not, _ = _get_symbol_min_limits(exchange, sym, lmt)
+                    if max_notional < _eff_min_not:
+                        _audit_emit_opp(_op_s, 'REJECTED', f'min_notional(max=${max_notional:.2f}<min=${_eff_min_not:.2f})')
+                        log.info(
+                            f"[MinNotional] {sym} skip: max_notional=${max_notional:.2f} "
+                            f"< exchange_min=${_eff_min_not:.2f}"
+                        )
+                        continue
 
+                    qty_leverage_based = max_notional / lmt
                     qty = min(qty_risk_based, qty_leverage_based)
 
                     # ══ [NOTIONAL CAP] ══
                     qty = cap_notional(qty, lmt)
 
-                    if qty * lmt < cfg.MIN_NOTIONAL:
-                        continue
+                    if qty * lmt < _eff_min_not:
+                        _rec_ok_lv = False
+                        if getattr(CFG, 'LIVE_RECOVERY_FLOOR_ENABLED', True) and max_notional >= _eff_min_not:
+                            _rec_q = _eff_min_not / lmt
+                            _rec_risk_lv = _rec_q * delta
+                            _max_rec_risk = equity_base * float(getattr(CFG, 'LIVE_RECOVERY_MAX_RISK_FRAC', 0.08))
+                            if _rec_risk_lv <= _max_rec_risk:
+                                qty = _rec_q
+                                risk_frac = _rec_risk_lv / max(equity_base, 1e-9)
+                                _rec_ok_lv = True
+                                log.info(
+                                    f"[RecoverySize] {sym} bumped notional to ${_eff_min_not:.2f} "
+                                    f"(risk={risk_frac*100:.2f}% <= {CFG.LIVE_RECOVERY_MAX_RISK_FRAC*100:.1f}%)"
+                                )
+                        if not _rec_ok_lv:
+                            _audit_emit_opp(_op_s, 'REJECTED', f'min_notional(size=${qty*lmt:.2f}<min=${_eff_min_not:.2f})')
+                            log.info(
+                                f"[MinNotional] {sym} skip: notional=${qty*lmt:.2f} < "
+                                f"min=${_eff_min_not:.2f}"
+                            )
+                            continue
 
                     # Store effective risk for heat tracking
                     sig.dynamic_risk = float(risk_frac)
@@ -22226,6 +24134,7 @@ def run_live(cfg, exchange):
                                 _has_exch_pos = True
 
                         if _has_exch_pos:
+                            _audit_emit_opp(_op_s, 'REJECTED', 'exchange_position_exists')
                             log.warning(
                                 f"[Entry-Cleanup] {sym} exchange has an "
                                 f"open position not in local state — "
@@ -22289,6 +24198,7 @@ def run_live(cfg, exchange):
                         # ══════════════════════════════════════════════════
                         if not ensure_symbol_setup(exchange, sym, dynamic_leverage,
                                                     margin_mode='isolated'):
+                            _audit_emit_opp(_op_s, 'REJECTED', 'symbol_setup_failed')
                             log.warning(f"[Entry] {sym} setup failed — skip")
                             continue
 
@@ -22351,14 +24261,17 @@ def run_live(cfg, exchange):
                                     save_watched_signals()
                                 continue
 
-                            # ══ [LiveRev] register watcher instead ══
-                            if getattr(CFG, "REVERSAL_CONFIRM_ENABLED", False):
+                            # ══ [LiveRev / Exhaustion] register watcher instead ══
+                            if (getattr(CFG, "REVERSAL_CONFIRM_ENABLED", False)
+                                    or getattr(CFG, "EXHAUSTION_ENTRY_ENABLED", False)):
                                 _ok = _register_reversal_watcher(
                                     exchange, sym, sd, qty, sig,
                                     int(dynamic_leverage), assets[sym],
                                     cap_ref=(cap_live if 'cap_live' in dir() else None)
                                 )
                                 if _ok:
+                                    _mark_live_signal_consumed(sym, sig)
+                                    _save_live_consumed_signals()
                                     try:
                                         save_reversal_watchers()
                                     except Exception:
@@ -22380,13 +24293,32 @@ def run_live(cfg, exchange):
                                 ad=assets[sym],
                             )
                             if rec is None:
-                                _sk = _live_sig_key(sym, sig)
-                                _LIVE_SIG_FAIL_COUNTS[_sk] = _LIVE_SIG_FAIL_COUNTS.get(_sk, 0) + 1
-                                if _LIVE_SIG_FAIL_COUNTS[_sk] >= 3:
-                                    _mark_live_signal_consumed(sym, sig)
-                                    _save_live_consumed_signals()
-                                log.info(f"[Pending] {sym} rejected — skip")
+                                _d_rsn = getattr(sig, '_defer_reason', None)
+                                if _d_rsn and getattr(CFG, 'LIVE_DEFERRED_ENABLED', True):
+                                    _register_deferred_signal(
+                                        sym, sig, assets[sym], qty, int(dynamic_leverage),
+                                        float(_mmr_sig or getattr(CFG, 'LIQ_FALLBACK_MMR', 0.02)),
+                                        float(risk_frac), _op_s, _d_rsn,
+                                    )
+                                else:
+                                    _sk = _live_sig_key(sym, sig)
+                                    _LIVE_SIG_FAIL_COUNTS[_sk] = _LIVE_SIG_FAIL_COUNTS.get(_sk, 0) + 1
+                                    if _LIVE_SIG_FAIL_COUNTS[_sk] >= 3:
+                                        _mark_live_signal_consumed(sym, sig)
+                                        _save_live_consumed_signals()
+                                    _audit_emit_opp(_op_s, 'REJECTED', 'place_pending_rejected')
+                                    log.info(f"[Pending] {sym} rejected — skip")
                                 continue
+                            _audit_emit_opp(_op_s, 'ACCEPTED', '', extra={
+                                'qty': float(rec.get('qty', qty)),
+                                'leverage': int(dynamic_leverage),
+                                'notional_usd': float(rec.get('qty', qty) * rec.get('price', lmt)),
+                                'dynamic_risk': float(risk_frac),
+                                'mmr': float(_mmr_sig or 0.02),
+                                'order_uid': str(rec.get('order_uid', '')),
+                                'exchange_order_id': str(rec.get('order_id', '')),
+                                'exec_mode': str(rec.get('execution_mode', '')),
+                            })
                             _mark_live_signal_consumed(sym, sig)
                             _save_live_consumed_signals()
                             try:
@@ -22527,6 +24459,8 @@ def run_live(cfg, exchange):
                         and _latest_bar_key is not None
                         and _latest_bar_key not in _LIVE_CONSUMED_SIGNALS):
                     for _rem_sig in _ordered_sigs:
+                        if _rem_sig.symbol in _DEFERRED_SIGNALS:
+                            continue
                         if not _is_live_signal_consumed(_rem_sig.symbol, _rem_sig):
                             _mark_live_signal_consumed(_rem_sig.symbol, _rem_sig)
                     _LIVE_CONSUMED_SIGNALS[_latest_bar_key] = time.time()
@@ -22599,8 +24533,9 @@ def run_live(cfg, exchange):
                     sleep_time = _to_close_w
             time.sleep(sleep_time)
             
-        except KeyboardInterrupt: 
+        except KeyboardInterrupt:
             log.info("تم إيقاف الروبوت يدوياً.")
+            _AUDIT.stop()
             break
         except Exception as e: 
             # [REV-FIX v2] escalate persistent failures (traceback at ERROR, alert, exit)
@@ -22743,6 +24678,16 @@ def main():
     p.add_argument("--reversal-fill", type=str, default=None,
                    choices=["target","close","best"],
                    help="Fill price source (default target)")
+    p.add_argument("--exhaustion-entry", action="store_true",
+                   help="[V5] Enable Dissipative Exhaustion Target + Sub-bar Bounce -> Marketable")
+    p.add_argument("--exhaustion-kappa", type=float, default=None,
+                   help="[V5] Exhaustion stopping distance multiplier (default: 1.20)")
+    p.add_argument("--exhaustion-max-hours", type=float, default=None,
+                   help="[V5] Max hours to wait for P_exhaust touch (default: 8.0)")
+    p.add_argument("--exhaustion-miss-tp", type=float, default=None,
+                   help="[V5] Missed-train TP progress threshold (default: 0.45)")
+    p.add_argument("--no-exhaustion-pact", action="store_true",
+                   help="[V5] Disable P_activation >= 0.35 gate in exhaustion mode")
     # ══ [SUB-BAR ENTRY] ══
     p.add_argument("--rev-subbar-entry", action="store_true", default=None,
                    help="[SubBar Entry] الدخول عند إغلاق شمعة التأكيد "
@@ -23001,10 +24946,40 @@ def main():
                    help="[Parity] Allow live to cascade into next signals of same bar")
     p.add_argument("--live-signal-max-age-s", type=float, default=None,
                    help="[Parity] Max age in seconds after bar close to accept live signal")
-    p.add_argument("--no-strided-4h", action="store_true",
-                   help="[Strided-4H] Disable 4-phase 4h streams (use standard 4h)")
-    p.add_argument("--strided-cooldown-hours", type=float, default=None,
-                   help="[Strided-4H] Cross-phase re-entry cooldown in hours (default 4.0)")
+    p.add_argument("--preflight", action="store_true",
+                   help="[Phase-1] Run pre-flight API/balance/MinNotional diagnostics and exit")
+    p.add_argument("--reset-state", action="store_true",
+                   help="[Phase-1] Reset peak/consumed/meta state files for current mode")
+    p.add_argument("--km-cache-hours", type=float, default=None,
+                   help="[Phase-1] KMeans model reuse hours in live (default: 12.0)")
+    p.add_argument("--maker-clamp-bps", type=float, default=None,
+                   help="[Phase-1] Max bps clamp to best_bid/ask for GTX -5022 guard (default: 15.0)")
+    p.add_argument("--no-recovery-floor", action="store_true",
+                   help="[Phase-1] Disable small-account recovery min-notional floor")
+    p.add_argument("--no-funding-guard", action="store_true",
+                   help="[Phase-2] Disable live funding rate guard")
+    p.add_argument("--max-funding-bps", type=float, default=None,
+                   help="[Phase-2] Max adverse funding rate in bps (default: 8.0)")
+    p.add_argument("--no-audit", action="store_true",
+                   help="[Phase-2] Disable async opportunity/order JSON & log audit")
+    p.add_argument("--no-slicer", action="store_true",
+                   help="[Phase-3] Disable live multi-chunk Quantum Order Slicer")
+    p.add_argument("--slicer-max-chunk-usd", type=float, default=None,
+                   help="[Phase-3] Max USD per order slice (default: 25000)")
+    p.add_argument("--slicer-pacing-ms", type=int, default=None,
+                   help="[Phase-3] Pacing ms between Marketable slices (default: 80)")
+    p.add_argument("--slicer-book-frac", type=float, default=None,
+                   help="[Phase-3] Max fraction of top-5 book liquidity per slice (default: 0.40)")
+    p.add_argument("--no-adaptive-pacing", action="store_true",
+                   help="[V3] Disable adaptive inter-slice pacing")
+    p.add_argument("--no-deferred", action="store_true",
+                   help="[V3] Disable Deferred Signal Queue for clamp-crossed signals")
+    p.add_argument("--clamp-sigma-mult", type=float, default=None,
+                   help="[V3] Dynamic Maker clamp multiplier on sigma_bar (default: 0.25)")
+    p.add_argument("--clamp-max-cap-bps", type=float, default=None,
+                   help="[V3] Dynamic Maker clamp ceiling in bps (default: 60.0)")
+    p.add_argument("--deferred-miss-tp-frac", type=float, default=None,
+                   help="[V3] TP progress fraction that invalidates a deferred signal (default: 0.45)")
     args = p.parse_args()
 
     # ══ [MFAL] CLI wiring ══
@@ -23289,20 +25264,56 @@ def main():
         CFG.LIVE_ENTRY_MARKETABLE = (args.entry_exec == "marketable")
     if getattr(args, "live_signal_max_age_s", None) is not None:
         CFG.LIVE_SIGNAL_MAX_AGE_S = float(args.live_signal_max_age_s)
-    if getattr(args, "no_strided_4h", False):
-        CFG.STRIDED_4H_ENABLED = False
-        log.info("[Strided-4H] DISABLED via --no-strided-4h")
-    if getattr(args, "strided_cooldown_hours", None) is not None:
-        CFG.STRIDED_4H_COOLDOWN_HOURS = float(args.strided_cooldown_hours)
-    if CFG.STRIDED_4H_ENABLED and CFG.timeframe == "4h":
-        _need_cache = max(200, int(CFG.n_assets * 5))
-        if CFG.LIVE_ASSET_CACHE_MAX < _need_cache:
-            CFG.LIVE_ASSET_CACHE_MAX = _need_cache
+    if getattr(args, "km_cache_hours", None) is not None:
+        CFG.LIVE_KM_CACHE_HOURS = float(args.km_cache_hours)
+    if getattr(args, "maker_clamp_bps", None) is not None:
+        CFG.LIVE_MAKER_CLAMP_MAX_BPS = float(args.maker_clamp_bps)
+    if getattr(args, "no_recovery_floor", False):
+        CFG.LIVE_RECOVERY_FLOOR_ENABLED = False
+    if getattr(args, "no_funding_guard", False):
+        CFG.LIVE_FUNDING_GUARD_ENABLED = False
+    if getattr(args, "max_funding_bps", None) is not None:
+        CFG.LIVE_FUNDING_MAX_ADVERSE_RATE = float(args.max_funding_bps) * 1e-4
+    if getattr(args, "no_audit", False):
+        CFG.AUDIT_ENABLED = False
+    if getattr(args, "no_slicer", False):
+        CFG.SLICER_ENABLED = False
+    if getattr(args, "slicer_max_chunk_usd", None) is not None:
+        CFG.SLICER_MAX_CHUNK_USD = float(args.slicer_max_chunk_usd)
+    if getattr(args, "slicer_pacing_ms", None) is not None:
+        CFG.SLICER_PACING_MS = int(args.slicer_pacing_ms)
+    if getattr(args, "slicer_book_frac", None) is not None:
+        CFG.SLICER_BOOK_DEPTH_FRAC = float(args.slicer_book_frac)
+    if getattr(args, "no_adaptive_pacing", False):
+        CFG.SLICER_ADAPTIVE_PACING = False
+    if getattr(args, "no_deferred", False):
+        CFG.LIVE_DEFERRED_ENABLED = False
+    if getattr(args, "clamp_sigma_mult", None) is not None:
+        CFG.LIVE_MAKER_CLAMP_SIGMA_MULT = float(args.clamp_sigma_mult)
+    if getattr(args, "clamp_max_cap_bps", None) is not None:
+        CFG.LIVE_MAKER_CLAMP_MAX_CAP_BPS = float(args.clamp_max_cap_bps)
+    if getattr(args, "deferred_miss_tp_frac", None) is not None:
+        CFG.LIVE_DEFERRED_MISS_TP_FRAC = float(args.deferred_miss_tp_frac)
+    if CFG.SLICER_ENABLED and CFG.mode in ('live', 'testnet'):
         log.info(
-            f"[Strided-4H] ENABLED | 4 phases (00/01/02/03 UTC) on 1h data | "
-            f"cooldown={CFG.STRIDED_4H_COOLDOWN_HOURS:.1f}h | "
-            f"live_cache_max={CFG.LIVE_ASSET_CACHE_MAX}"
+            f"[Slicer] ENABLED | max_chunk=${CFG.SLICER_MAX_CHUNK_USD:,.0f} "
+            f"book_frac={CFG.SLICER_BOOK_DEPTH_FRAC*100:.0f}% "
+            f"pacing={CFG.SLICER_PACING_MS}ms "
+            f"panic_liq={CFG.SLICER_EXIT_ESCALATION_LIQ_PCT*100:.0f}%"
         )
+    if getattr(args, "reset_state", False):
+        for _sf in (
+            f"live_peak_{CFG.mode}.json",
+            f"live_consumed_signals_{CFG.mode}.json",
+            f"pending_orders_{CFG.mode}.json",
+            f"symbol_meta_{CFG.mode}.json",
+        ):
+            if os.path.exists(_sf):
+                try:
+                    os.remove(_sf)
+                    log.info(f"[ResetState] removed {_sf}")
+                except Exception as _re:
+                    log.warning(f"[ResetState] failed {_sf}: {_re}")
     log.info(f"[Parity] strict={CFG.PARITY_STRICT_BACKTEST} "
              f"entry_exec={'marketable' if CFG.LIVE_ENTRY_MARKETABLE else 'maker'} "
              f"single_pass_bar={CFG.LIVE_SINGLE_PASS_PER_BAR}")
@@ -23426,6 +25437,20 @@ def main():
                      f"fallback={CFG.REV_ROE_FALLBACK} abort_kappa={CFG.REV_ABORT_KAPPA} "
                      f"max_symbols={CFG.REV_ROE_MAX_SYMBOLS or CFG.MAX_CONCURRENT_ASSETS}  "
                      f"NOTE: unconfirmed touches are flattened - see roe_stats_<mode>.csv")
+    if getattr(args, "exhaustion_entry", False):
+        CFG.EXHAUSTION_ENTRY_ENABLED = True
+    if getattr(args, "exhaustion_kappa", None) is not None:
+        CFG.EXHAUSTION_KAPPA = float(args.exhaustion_kappa)
+    if getattr(args, "exhaustion_max_hours", None) is not None:
+        CFG.EXHAUSTION_MAX_HOURS = float(args.exhaustion_max_hours)
+    if getattr(args, "exhaustion_miss_tp", None) is not None:
+        CFG.EXHAUSTION_MISS_TP_FRAC = float(args.exhaustion_miss_tp)
+    if getattr(args, "no_exhaustion_pact", False):
+        CFG.EXHAUSTION_USE_P_ACT = False
+    if CFG.EXHAUSTION_ENTRY_ENABLED:
+        log.info(f"[Exhaustion-V5] ENABLED | kappa={CFG.EXHAUSTION_KAPPA} "
+                 f"max_h={CFG.EXHAUSTION_MAX_HOURS}h miss_tp={CFG.EXHAUSTION_MISS_TP_FRAC} "
+                 f"p_act={CFG.EXHAUSTION_USE_P_ACT}")
     if CFG.REVERSAL_CONFIRM_ENABLED:
         log.info(f"[Reversal] ENABLED "
                  f"touch={CFG.REVERSAL_TOUCH_SUBBARS}sb "
@@ -23602,11 +25627,11 @@ def main():
                     "(NOT recommended: live may fail to exit Apex)")
     else:
         log.info(
-            f"[Apex-Parity] ENABLED | urgent="
-            f"{CFG.PO_EXIT_APEX_URGENT} "
-            f"market_fallback={CFG.PO_EXIT_APEX_MARKET_FALLBACK} "
-            f"(Apex/Topo-Div → taker exits in backtest, "
-            f"marketable+fallback in live)"
+            f"[Exit-Parity] Apex={CFG.PO_EXIT_APEX_URGENT} "
+            f"MaxHold={CFG.PO_EXIT_MAXHOLD_URGENT} "
+            f"cross_buf={CFG.PO_EXIT_CROSS_BUFFER_BPS:.1f}bps "
+            f"fallback=(apex:{CFG.PO_EXIT_APEX_MARKET_FALLBACK}, "
+            f"maxhold:{CFG.PO_EXIT_MAXHOLD_MARKET_FALLBACK})"
         )
 
     # ══ [OppTP] Opposite-Signal Adaptive TP ══
@@ -23804,7 +25829,15 @@ def main():
 
     if CFG.mode == "testnet":
         # تم تحديث الدالة لتدعم خوادم Demo Trading الجديدة الخاصة بـ Binance
-        exchange.enable_demo_trading(True) 
+        exchange.enable_demo_trading(True)
+
+    if getattr(args, "preflight", False):
+        _run_preflight_check(exchange, CFG)
+        return
+
+    if not _acquire_instance_lock(CFG.mode):
+        log.error(f"[Lock] Another QTT instance is already running in mode={CFG.mode}! Exiting.")
+        return
 
     run_live(CFG, exchange)
 
