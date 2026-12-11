@@ -242,6 +242,8 @@ def main() -> int:
     ap.add_argument("--rule-min-score", type=int, default=None)
     ap.add_argument("--max-age-s", type=float, default=900.0,
                     help="Max seconds after bar close to still publish a signal (default: 900s)")
+    ap.add_argument("--maxcon", type=int, default=0,
+                    help="Max top opportunities to publish per bar/cycle (0 = unlimited, 1 = best only)")
     ap.add_argument("--poll-secs", type=int, default=10)
     ap.add_argument("--cards-file", default="recommendations_cards.txt")
     ap.add_argument("--jsonl-file", default="recommendations_log.jsonl")
@@ -403,6 +405,7 @@ def main() -> int:
                         bot.compute_rule_thresholds(assets)
                     sigs = bot.filter_signals_rules(sigs, assets)
 
+                candidates = []
                 for sig in sigs:
                     sym = str(sig.symbol)
                     ad = assets.get(sym)
@@ -414,12 +417,23 @@ def main() -> int:
                     key = f"{sym}|{int(ts_u.timestamp())}|{sig.action}"
                     if key in seen:
                         continue
-
                     bar_close_ep = float(ts_u.timestamp()) + float(tf_sec)
                     age_s = time.time() - bar_close_ep
                     if age_s > float(args.max_age_s):
                         seen[key] = time.time()
                         continue
+                    candidates.append((int(ts_u.timestamp()), float(sig.score), sig, sym, ad, key))
+
+                candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                if int(args.maxcon) > 0 and len(candidates) > int(args.maxcon):
+                    _total_c = len(candidates)
+                    for _, _, _, _, _, _sk_key in candidates[int(args.maxcon):]:
+                        seen[_sk_key] = time.time()
+                    _save_seen(args.seen_file, seen)
+                    candidates = candidates[:int(args.maxcon)]
+                    print(f"[MaxCon] Selected top {len(candidates)}/{_total_c} opportunity(ies) by score.")
+
+                for _, _, sig, sym, ad, key in candidates:
 
                     # Fetch live ticker price for the recommendation card
                     live_px = float(sig.price)

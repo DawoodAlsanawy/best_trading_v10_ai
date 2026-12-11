@@ -1,6 +1,6 @@
 # ═══ [DYNAMIC-SL-PARITY-PATCH-APPLIED] ═══
 # ═══ [SLICER-PARALLEL-DEFERRED-V3-APPLIED] ═══
-# ═══ [SUBBAR-EQUITY-CHARTS-APPLIED] ═══
+# ═══ [MAIN-RAW-SIGNAL-LEVELS-APPLIED] ═══
 # ═══ [PHASE3-SLICER-V1-APPLIED] ═══
 # ═══ [PHASE2-HARDENED-V1-APPLIED] ═══
 # ═══ [PHASE1-HARDENED-V1-APPLIED] ═══
@@ -4073,10 +4073,19 @@ def _recompute_entry_geometry_at_market(sig, ad, entry_ci, entry_fi, cfg):
 
         if sig.action == "BUY":
             sl_new = S_new - sl_dist_new
-            tp_new = S_new + (sl_dist_new * 2.0)
         else:
             sl_new = S_new + sl_dist_new
-            tp_new = S_new - (sl_dist_new * 2.0)
+        if getattr(cfg, 'USE_GEODESIC_TARGET', True):
+            _geo_tp2 = compute_geodesic_target(
+                S_new, ad.geodesic_accel[entry_fi], ad.friction[entry_fi], ad.delta_gap[entry_fi], cfg
+            )
+            if _geo_tp2 > 0 and np.isfinite(_geo_tp2):
+                tp_new = (S_new + _geo_tp2) if sig.action == "BUY" else max(1e-9, S_new - _geo_tp2)
+            else:
+                tp_new = (S_new + sl_dist_new * 2.0) if sig.action == "BUY" else max(1e-9, S_new - sl_dist_new * 2.0)
+        else:
+            _tp_m2 = float(getattr(cfg, 'TP_MULT', 2.0))
+            tp_new = (S_new + sl_dist_new * _tp_m2) if sig.action == "BUY" else max(1e-9, S_new - sl_dist_new * _tp_m2)
 
         return {
             'entry_px': p_current,
@@ -6231,11 +6240,21 @@ def build_signals(assets, mode="backtest"):
             tunnel_entry_p = (p - _entry_dip) if action == "BUY" \
                              else (p + _entry_dip)
             
-            # حساب الوقف والهدف بناءً على سعر النفق (Limit Entry)
+            # حساب الوقف والهدف الفيزيائي الأصلي بناءً على سعر النفق
             sl_dist = compute_geodesic_stop(tunnel_entry_p, ad, fi, CFG)
             sl = tunnel_entry_p - sl_dist if action == "BUY" else tunnel_entry_p + sl_dist
-            _tp_mult = float(getattr(CFG, 'TP_MULT', 1.5))
-            tp1 = tunnel_entry_p + (sl_dist * _tp_mult) if action == "BUY" else tunnel_entry_p - (sl_dist * _tp_mult)
+            if getattr(CFG, 'USE_GEODESIC_TARGET', True):
+                _geo_tp = compute_geodesic_target(
+                    tunnel_entry_p, ad.geodesic_accel[fi], ad.friction[fi], ad.delta_gap[fi], CFG
+                )
+                if _geo_tp > 0 and np.isfinite(_geo_tp):
+                    tp1 = (tunnel_entry_p + _geo_tp) if action == "BUY" else max(1e-9, tunnel_entry_p - _geo_tp)
+                else:
+                    _tp_mult = float(getattr(CFG, 'TP_MULT', 1.5))
+                    tp1 = (tunnel_entry_p + sl_dist * _tp_mult) if action == "BUY" else max(1e-9, tunnel_entry_p - sl_dist * _tp_mult)
+            else:
+                _tp_mult = float(getattr(CFG, 'TP_MULT', 1.5))
+                tp1 = (tunnel_entry_p + sl_dist * _tp_mult) if action == "BUY" else max(1e-9, tunnel_entry_p - sl_dist * _tp_mult)
             
 
             # حظر الصفقات الهشة التي تكون تكلفتها أكبر من ربحها
@@ -7849,24 +7868,20 @@ def _advance(pos, ad, to_ci, partial_cb=None, opp_by_sym_ci=None):
                         _trig = pos.entry_px + pos.sl_dist_initial * _ptr
                         if s_high >= _trig:
                             pos.partial_taken = True
-                            pos._partial_sub_idx = j
                             partial_cb(pos, _trig, cidx)
                     else:
                         _trig = pos.entry_px - pos.sl_dist_initial * _ptr
                         if s_low <= _trig:
                             pos.partial_taken = True
-                            pos._partial_sub_idx = j
                             partial_cb(pos, _trig, cidx)
 
                 # SL / TP check on sub-bar
                 res, px = _check_sl_tp(s_high, s_low, p, fi)
                 if res == "SL":
                     pos.trail_sl = trail_sl; pos.current_ci = cidx
-                    pos._exit_sub_idx = j
                     return px, "Emergency SL", cidx
                 if res == "TP":
                     pos.trail_sl = trail_sl; pos.current_ci = cidx
-                    pos._exit_sub_idx = j
                     # [BEEsc-LABEL] ميّز الخروج عند entry (BEEsc) عن TP الأصلي
                     _tp_label = ("BEEsc-breakeven"
                                  if getattr(pos, '_be_esc_done', False)
@@ -8362,131 +8377,6 @@ def cap_notional(qty: float, price: float) -> float:
         return cap / price
     return qty
 
-_LAST_SUBBAR_EQUITY: Dict = {'values': None, 'timestamps': None}
-
-
-def _build_subbar_equity_curve(mtm_records: List[Dict], assets: Dict, init_cap: float) -> None:
-    """
-    Reconstructs Mark-to-Market Total Equity at the close of every sub-bar
-    (Realized Capital + Unrealized PnL of all open positions).
-    """
-    global _LAST_SUBBAR_EQUITY
-    _LAST_SUBBAR_EQUITY = {'values': None, 'timestamps': None}
-    if not mtm_records or not assets:
-        return
-    try:
-        tf_sec = int(CFG.TF_SECONDS) if getattr(CFG, 'TF_SECONDS', 0) > 0 else 3600
-        sub_pm = 1
-        for _ad in assets.values():
-            if getattr(_ad, 'sub_per_main', 0) >= 2 and getattr(_ad, 'sub_closes', None) is not None:
-                sub_pm = int(_ad.sub_per_main)
-                break
-        sub_sec = max(1, tf_sec // max(sub_pm, 1))
-
-        asset_epochs: Dict[str, np.ndarray] = {}
-        for _s, _ad in assets.items():
-            _ts_idx = pd.DatetimeIndex(_ad.timestamps)
-            if _ts_idx.tz is None:
-                _ts_idx = _ts_idx.tz_localize('UTC')
-            asset_epochs[_s] = (_ts_idx.asi8 // 1_000_000_000).astype(np.int64)
-
-        def _event_epoch(sym_e: str, ci: int, sub_j: int, is_open: bool = False) -> int:
-            ep_arr = asset_epochs.get(sym_e)
-            if ep_arr is None or len(ep_arr) == 0:
-                return 0
-            ci_c = max(0, min(int(ci), len(ep_arr) - 1))
-            ad_e = assets[sym_e]
-            pm_e = int(getattr(ad_e, 'sub_per_main', 0) or 1)
-            ss_e = max(1, tf_sec // max(pm_e, 1))
-            if is_open:
-                j_eff = 0 if int(sub_j) < 0 else int(sub_j)
-                return int(ep_arr[ci_c]) + (j_eff + 1) * ss_e
-            j_eff = (pm_e - 1) if int(sub_j) < 0 else int(sub_j)
-            return int(ep_arr[ci_c]) + (j_eff + 1) * ss_e
-
-        t_min = min(_event_epoch(r['symbol'], r['entry_ci'], r['entry_sub'], is_open=True) for r in mtm_records)
-        t_max = max(_event_epoch(r['symbol'], r['exit_ci'], r['exit_sub'], is_open=False) for r in mtm_records)
-        if t_min <= 0 or t_max <= t_min:
-            return
-
-        grid_ts = np.arange(t_min - sub_sec, t_max + sub_sec, sub_sec, dtype=np.int64)
-        M = len(grid_ts)
-        if M < 2:
-            return
-
-        realized_delta = np.zeros(M, dtype=np.float64)
-        unrealized_mtm = np.zeros(M, dtype=np.float64)
-
-        for r in mtm_records:
-            sym = r['symbol']
-            ad = assets.get(sym)
-            if ad is None:
-                continue
-            ep_arr = asset_epochs[sym]
-            t_ent = _event_epoch(sym, r['entry_ci'], r['entry_sub'], is_open=True)
-            t_ext = _event_epoch(sym, r['exit_ci'], r['exit_sub'], is_open=False)
-            i_ent = max(0, min(int(np.searchsorted(grid_ts, t_ent, side='left')), M - 1))
-            i_ext = max(i_ent, min(int(np.searchsorted(grid_ts, t_ext, side='left')), M - 1))
-
-            partials = sorted(r.get('partials') or [], key=lambda x: (x[0], x[1]))
-            part_idx_events = []
-            for p_ci, p_sub, p_net, p_qty in partials:
-                t_p = _event_epoch(sym, p_ci, p_sub, is_open=False)
-                i_p = max(i_ent, min(int(np.searchsorted(grid_ts, t_p, side='left')), i_ext))
-                realized_delta[i_p] += float(p_net)
-                part_idx_events.append((i_p, float(p_qty)))
-
-            realized_delta[i_ext] += float(r['net_final'])
-            if i_ext <= i_ent:
-                continue
-
-            c0 = max(0, int(r['entry_ci']))
-            c1 = min(len(ad.closes) - 1, int(r['exit_ci']))
-            use_sub = (getattr(ad, 'sub_closes', None) is not None and getattr(ad, 'sub_per_main', 0) >= 2)
-            if use_sub:
-                pm_a = int(ad.sub_per_main)
-                ss_a = max(1, tf_sec // pm_a)
-                sub_block = ad.sub_closes[c0: c1 + 1].reshape(-1)
-                main_starts = ep_arr[c0: c1 + 1]
-                sub_offs = (np.arange(1, pm_a + 1, dtype=np.int64) * ss_a)
-                px_ts = (main_starts[:, None] + sub_offs[None, :]).reshape(-1)
-                px_vals = sub_block.astype(np.float64, copy=True)
-                if not np.all(np.isfinite(px_vals)):
-                    last_v = float(r['entry_px'])
-                    for _k in range(len(px_vals)):
-                        if np.isfinite(px_vals[_k]) and px_vals[_k] > 0:
-                            last_v = px_vals[_k]
-                        else:
-                            px_vals[_k] = last_v
-            else:
-                px_ts = ep_arr[c0: c1 + 1] + tf_sec
-                px_vals = ad.closes[c0: c1 + 1].astype(np.float64)
-
-            seg_ts = grid_ts[i_ent:i_ext]
-            idx_map = np.clip(np.searchsorted(px_ts, seg_ts, side='right') - 1, 0, len(px_vals) - 1)
-            seg_px = px_vals[idx_map]
-
-            qty_arr = np.full(len(seg_ts), float(r['qty_initial']), dtype=np.float64)
-            for i_p, p_qty in part_idx_events:
-                rel = i_p - i_ent
-                if 0 <= rel < len(qty_arr):
-                    qty_arr[rel:] = np.maximum(0.0, qty_arr[rel:] - p_qty)
-
-            sign = 1.0 if r['action'] == 'BUY' else -1.0
-            entry_px = float(r['entry_px'])
-            fee_rate = float(r['entry_fee_rate'])
-            mtm = sign * (seg_px - entry_px) * qty_arr - (qty_arr * entry_px * fee_rate)
-            unrealized_mtm[i_ent:i_ext] += mtm
-
-        total_eq = float(init_cap) + np.cumsum(realized_delta) + unrealized_mtm
-        total_eq = np.maximum(total_eq, 1e-6)
-        _LAST_SUBBAR_EQUITY['values'] = total_eq
-        _LAST_SUBBAR_EQUITY['timestamps'] = pd.to_datetime(grid_ts, unit='s', utc=True)
-        log.info(f"  [SubBar-Equity] reconstructed {M:,} sub-bar points ({sub_sec}s step)")
-    except Exception as _e:
-        log.warning(f"[SubBar-Equity] reconstruction failed: {_e}")
-
-
 def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
     """
     محاكاة المحفظة متعددة المراكز (Backtest Engine):
@@ -8498,7 +8388,6 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
     peak_cap = capital
     equity   = [capital]
     trades_out: List[Trade] = []
-    _mtm_records: List[Dict] = []
     open_pos: Dict[str, OpenPosition] = {}
     # ══ [RE-ENTRY COOLDOWN] Track last exit bar per symbol ══
     last_exit_ci: Dict[str, int] = {}
@@ -8586,25 +8475,14 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
         funding_payments = max(0, hold_bars) // CFG.FUNDING_INTERVAL_BARS
         funding_cost = pos.pos_size * pos.entry_px * CFG.FUNDING_RATE_COST * funding_payments
 
+        # [P1.1] partial_pnl already booked into capital in _partial_tp
+        # → exclude it from the capital delta
         _partial = float(getattr(pos, 'partial_pnl', 0.0))
-        net = gross - fee - funding_cost + _partial
+        net = gross - fee - funding_cost + _partial   # trade-level PnL (unchanged)
         cap0 = pos.entry_cap
         capital = max(capital + (net - _partial), 0.)
         peak_cap= max(peak_cap, capital)
         equity.append(capital)
-        _mtm_records.append({
-            'symbol': sig.symbol,
-            'action': sig.action,
-            'entry_ci': int(pos.entry_ci),
-            'entry_sub': int(pos.entry_sub_idx),
-            'exit_ci': int(exit_ci),
-            'exit_sub': int(getattr(pos, '_exit_sub_idx', -1)),
-            'entry_px': float(pos.entry_px),
-            'qty_initial': float(getattr(pos, '_qty_initial', pos.pos_size)),
-            'entry_fee_rate': float(_entry_fee_rate),
-            'net_final': float(net - _partial),
-            'partials': list(getattr(pos, '_mtm_partials', [])),
-        })
 
         lr = float(np.log((cap0+net)/cap0)) if cap0>0 else 0.
         lw = (pos.pos_size*pos.entry_px) > (adv_here*24*CFG.MAX_ADV_FRACTION)
@@ -8697,11 +8575,6 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
         capital += _net
         peak_cap = max(peak_cap, capital)
         equity.append(capital)
-        if not hasattr(pos, '_qty_initial'):
-            pos._qty_initial = float(pos.pos_size)
-        if not hasattr(pos, '_mtm_partials'):
-            pos._mtm_partials = []
-        pos._mtm_partials.append((int(ci), int(getattr(pos, '_partial_sub_idx', -1)), float(_net), float(_close_qty)))
         pos.partial_pnl = pos.partial_pnl + _net
         pos.pos_size -= _close_qty
         log.debug(f"[PartialTP] {sig.symbol} closed {_pct*100:.0f}% "
@@ -9145,7 +9018,6 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
         ep = ad.closes[-1]
         _close(pos, ad, ep, "EndOfData", len(ad.closes)-1)
 
-    _build_subbar_equity_curve(_mtm_records, assets, CFG.INITIAL_CAPITAL)
     return trades_out, equity
 
 
@@ -9312,26 +9184,17 @@ def plot_results_v2(trades, equity, m, out="quantum_v6_results_v2.png"):
             'text.color': tc, 'axes.labelcolor': tc,
             'xtick.color': tc, 'ytick.color': tc
         })
-        _sb_eq = _LAST_SUBBAR_EQUITY.get('values')
-        _sb_ts = _LAST_SUBBAR_EQUITY.get('timestamps')
-        _has_sb = (_sb_eq is not None and _sb_ts is not None and len(_sb_eq) > 1)
-        eq = np.asarray(_sb_eq, dtype=np.float64) if _has_sb else (np.array(equity) if len(equity) > 0 else np.array([0]))
-        _peak_sb = np.maximum.accumulate(eq)
-        _dd_sb_max = float(np.max((_peak_sb - eq) / (_peak_sb + 1e-12) * 100.0)) if len(eq) > 0 else m.get('max_drawdown_pct', 0)
+        eq = np.array(equity) if len(equity) > 0 else np.array([0])
         
         # ── Row 1: Macro ──
         ax = fig.add_subplot(gs[0, :])
-        if _has_sb:
-            ax.semilogy(_sb_ts, eq, c='#00e5ff', lw=0.7, alpha=0.9)
-            _eq_lbl = f"Equity Sub-Bar MTM (Log) | {len(eq):,} bars | {m['n_trades']:,} trades"
-        else:
-            ax.semilogy(eq, c='#00e5ff', lw=0.8, alpha=0.9)
-            _eq_lbl = f"Equity (Log) | {m['n_trades']:,} trades"
+        ax.semilogy(eq, c='#00e5ff', lw=0.8, alpha=0.9)
         ax.axhline(CFG.INITIAL_CAPITAL, c='#ff6b6b', ls='--', lw=1)
         ax.set_facecolor(bk); ax.grid(True, c=gr, lw=0.4)
         ax.set_title(
-            f"{_eq_lbl} | Final=${m.get('final_capital', 0):,.0f} | "
-            f"MaxDD={_dd_sb_max:.1f}%",
+            f"Equity (Log) | {m['n_trades']:,} trades | "
+            f"Final=${m.get('final_capital', 0):,.0f} | "
+            f"MaxDD={m.get('max_drawdown_pct', 0):.1f}%",
             c='#00e5ff', fontsize=14, fontweight='bold')
         
         # ── Row 2 col 0: Rolling Sharpe ──
@@ -9390,13 +9253,9 @@ def plot_results_v2(trades, equity, m, out="quantum_v6_results_v2.png"):
         ax = fig.add_subplot(gs[1, 3])
         peak = np.maximum.accumulate(eq)
         dd = (peak - eq) / (peak + 1e-12) * 100
-        if _has_sb:
-            ax.fill_between(_sb_ts, 0, -dd, color='#ef5350', alpha=0.6)
-            ax.tick_params(axis='x', labelsize=7, rotation=25)
-        else:
-            ax.fill_between(range(len(dd)), 0, -dd, color='#ef5350', alpha=0.6)
+        ax.fill_between(range(len(dd)), 0, -dd, color='#ef5350', alpha=0.6)
         ax.set_facecolor(bk); ax.grid(True, c=gr, lw=0.4)
-        ax.set_title(f"Drawdown Sub-Bar (max={float(np.max(dd)):.1f}%)",
+        ax.set_title(f"Drawdown (max={m.get('max_drawdown_pct', 0):.1f}%)",
                      c='#ef5350', fontsize=10)
         
         # ── Row 3 col 0: Exit Reasons ──
@@ -9663,28 +9522,18 @@ def plot_results(trades, equity, m, out="quantum_v6_results.png"):
     bk,tc,gr = '#111111','#e0e0e0','#2a2a2a'
     plt.rcParams.update({'text.color':tc,'axes.labelcolor':tc,
                          'xtick.color':tc,'ytick.color':tc})
-    _sb_eq = _LAST_SUBBAR_EQUITY.get('values')
-    _sb_ts = _LAST_SUBBAR_EQUITY.get('timestamps')
-    _has_sb = (_sb_eq is not None and _sb_ts is not None and len(_sb_eq) > 1)
-    eq = np.asarray(_sb_eq, dtype=np.float64) if _has_sb else np.array(equity)
-    _peak_sb = np.maximum.accumulate(eq)
-    _dd_sb_max = float(np.max((_peak_sb - eq) / (_peak_sb + 1e-12) * 100.0)) if len(eq) > 0 else m['max_drawdown_pct']
+    eq = np.array(equity)
 
-    # منحنى رأس المال الشمعي (Sub-Bar MTM)
+    # منحنى الأسهم (عرض كامل)
     ax1 = fig.add_subplot(gs[0,:])
-    if _has_sb:
-        ax1.semilogy(_sb_ts, eq, c='#00e5ff', lw=0.7, alpha=0.9)
-        ax1.fill_between(_sb_ts, CFG.INITIAL_CAPITAL, eq,
-                         where=eq>=CFG.INITIAL_CAPITAL, color='#00e5ff', alpha=0.08)
-    else:
-        ax1.semilogy(eq, c='#00e5ff', lw=0.7, alpha=0.9)
-        ax1.fill_between(range(len(eq)), CFG.INITIAL_CAPITAL, eq,
-                         where=eq>=CFG.INITIAL_CAPITAL, color='#00e5ff', alpha=0.08)
+    ax1.semilogy(eq, c='#00e5ff', lw=0.7, alpha=0.9)
+    ax1.fill_between(range(len(eq)), CFG.INITIAL_CAPITAL, eq,
+                     where=eq>=CFG.INITIAL_CAPITAL, color='#00e5ff', alpha=0.08)
     ax1.axhline(CFG.INITIAL_CAPITAL, c='#ff6b6b', ls='--', lw=1.)
     ax1.set_facecolor(bk); ax1.grid(True,c=gr,lw=0.4)
     ax1.set_title(
-        f"منحنى رأس المال بعد كل شمعة فرعية (Sub-Bar MTM Log) | "
-        f"{m['n_trades']:,} صفقة | MaxDD={_dd_sb_max:.1f}%",
+        f"منحنى الأسهم (Log) | v6.0 Singularity Engine | "
+        f"{m['n_trades']:,} صفقة | MaxDD={m['max_drawdown_pct']:.1f}%",
         c='#00e5ff', fontsize=11)
 
     # توزيع ln(1+fR)
@@ -9701,13 +9550,9 @@ def plot_results(trades, equity, m, out="quantum_v6_results.png"):
     # Drawdown
     ax3 = fig.add_subplot(gs[1,1])
     peak=np.maximum.accumulate(eq); dd=(peak-eq)/(peak+1e-12)*100
-    if _has_sb:
-        ax3.fill_between(_sb_ts, 0, -dd, color='#ef5350', alpha=0.6)
-        ax3.tick_params(axis='x', labelsize=7, rotation=25)
-    else:
-        ax3.fill_between(range(len(dd)),0,-dd,color='#ef5350',alpha=0.6)
+    ax3.fill_between(range(len(dd)),0,-dd,color='#ef5350',alpha=0.6)
     ax3.set_facecolor(bk); ax3.grid(True,c=gr,lw=0.4)
-    ax3.set_title(f"Drawdown Sub-Bar (max={float(np.max(dd)):.1f}%)",c='#ef5350',fontsize=10)
+    ax3.set_title(f"Drawdown (max={m['max_drawdown_pct']:.1f}%)",c='#ef5350',fontsize=10)
 
     # ① توزيع T_info (درجة الحرارة المعلوماتية)
     ax4 = fig.add_subplot(gs[1,2])
@@ -10440,35 +10285,30 @@ def generate_html_report(trades, equity, m, out="report.html"):
         return
     
     try:
-        _sb_eq = _LAST_SUBBAR_EQUITY.get('values')
-        _sb_ts = _LAST_SUBBAR_EQUITY.get('timestamps')
-        _has_sb = (_sb_eq is not None and _sb_ts is not None and len(_sb_eq) > 1)
-        eq = np.asarray(_sb_eq, dtype=np.float64) if _has_sb else (np.array(equity) if len(equity) > 0 else np.array([0]))
-        _x_vals = _sb_ts.strftime('%Y-%m-%d %H:%M').tolist() if _has_sb else list(range(len(eq)))
-        _TraceCls = go.Scattergl if len(eq) > 10000 else go.Scatter
+        eq = np.array(equity) if len(equity) > 0 else np.array([0])
         n_trades = len(trades)
         
         # ═══ Overview charts ═══
-        # 1. Equity curve (Sub-Bar MTM)
+        # 1. Equity curve
         fig_eq = go.Figure()
-        fig_eq.add_trace(_TraceCls(
-            x=_x_vals, y=eq.tolist(), mode='lines', name='Total Equity (Sub-Bar MTM)',
+        fig_eq.add_trace(go.Scatter(
+            y=eq.tolist(), mode='lines', name='Equity',
             line=dict(color='#00e5ff', width=1.5)
         ))
         fig_eq.add_hline(y=CFG.INITIAL_CAPITAL, line_dash="dash",
                           line_color="red", opacity=0.6)
         fig_eq.update_layout(
-            title="Total Equity After Every Sub-Bar Close (Log Scale)" if _has_sb else "Equity Curve (Log Scale)",
+            title="Equity Curve (Log Scale)",
             yaxis_type="log", template="plotly_dark",
             height=400, showlegend=False
         )
         
-        # 2. Drawdown (Sub-Bar MTM)
+        # 2. Drawdown
         peak = np.maximum.accumulate(eq)
         dd_pct = (peak - eq) / (peak + 1e-12) * 100
         fig_dd = go.Figure()
-        fig_dd.add_trace(_TraceCls(
-            x=_x_vals, y=(-dd_pct).tolist(), fill='tozeroy',
+        fig_dd.add_trace(go.Scatter(
+            y=(-dd_pct).tolist(), fill='tozeroy',
             mode='lines', name='Drawdown',
             line=dict(color='#ef5350', width=1)
         ))
@@ -24778,7 +24618,9 @@ def main():
                    help="BEEsc-Cancel skipped if nearest swing "
                         "support/resistance was BROKEN by close")
     p.add_argument("--tp-mult", type=float, default=None,
-                   help="Override TP_MULT")
+                   help="Override TP_MULT (disables raw geodesic target)")
+    p.add_argument("--use-tp-mult", action="store_true",
+                   help="Use fixed TP_MULT instead of raw compute_geodesic_target")
     p.add_argument("--partial-tp-r", type=float, default=None,
                    help="Override PARTIAL_TP_R")
     p.add_argument("--sl-widen-mult", type=float, default=None,
@@ -25426,9 +25268,13 @@ def main():
     if getattr(args, "no_breakeven", False):
         CFG.BREAKEVEN_ENABLED = False
         log.info("[Ablation] BREAKEVEN DISABLED")
+    if getattr(args, "use_tp_mult", False):
+        CFG.USE_GEODESIC_TARGET = False
     if getattr(args, "tp_mult", None) is not None:
         CFG.TP_MULT = float(args.tp_mult)
-        log.info(f"[Ablation] TP_MULT = {CFG.TP_MULT}")
+        CFG.USE_GEODESIC_TARGET = False
+        log.info(f"[Ablation] TP_MULT = {CFG.TP_MULT} (raw geodesic target disabled)")
+    log.info(f"[RawLevels] MAX_SL_FRAC={CFG.MAX_SL_FRAC} SL_WIDEN_MULT={CFG.SL_WIDEN_MULT} USE_GEODESIC_TARGET={CFG.USE_GEODESIC_TARGET}")
     if getattr(args, "partial_tp_r", None) is not None:
         CFG.PARTIAL_TP_R = float(args.partial_tp_r)
         log.info(f"[Ablation] PARTIAL_TP_R = {CFG.PARTIAL_TP_R}")
@@ -25449,9 +25295,13 @@ def main():
     if getattr(args, "no_breakeven", False):
         CFG.BREAKEVEN_ENABLED = False
         log.info("[Ablation] BREAKEVEN DISABLED")
+    if getattr(args, "use_tp_mult", False):
+        CFG.USE_GEODESIC_TARGET = False
     if getattr(args, "tp_mult", None) is not None:
         CFG.TP_MULT = float(args.tp_mult)
-        log.info(f"[Ablation] TP_MULT = {CFG.TP_MULT}")
+        CFG.USE_GEODESIC_TARGET = False
+        log.info(f"[Ablation] TP_MULT = {CFG.TP_MULT} (raw geodesic target disabled)")
+    log.info(f"[RawLevels] MAX_SL_FRAC={CFG.MAX_SL_FRAC} SL_WIDEN_MULT={CFG.SL_WIDEN_MULT} USE_GEODESIC_TARGET={CFG.USE_GEODESIC_TARGET}")
     if getattr(args, "partial_tp_r", None) is not None:
         CFG.PARTIAL_TP_R = float(args.partial_tp_r)
         log.info(f"[Ablation] PARTIAL_TP_R = {CFG.PARTIAL_TP_R}")
