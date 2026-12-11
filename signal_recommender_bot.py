@@ -233,9 +233,11 @@ def main() -> int:
     ap.add_argument("--enable-sell", action="store_true")
     ap.add_argument("--sell-gauge-pct", type=float, default=0.85)
     ap.add_argument("--sell-require-ema-down", action="store_true")
-    ap.add_argument("--tp-mult", type=float, default=7.0)
-    ap.add_argument("--sl-widen-mult", type=float, default=1.3)
-    ap.add_argument("--partial-tp-r", type=float, default=3.0)
+    ap.add_argument("--tp-mult", type=float, default=None)
+    ap.add_argument("--sl-widen-mult", type=float, default=None)
+    ap.add_argument("--partial-tp-r", type=float, default=None)
+    ap.add_argument("--use-tp-mult", action="store_true",
+                    help="Use CFG.TP_MULT instead of raw compute_geodesic_target")
     ap.add_argument("--rule-filter", action="store_true")
     ap.add_argument("--rule-min-score", type=int, default=None)
     ap.add_argument("--max-age-s", type=float, default=900.0,
@@ -255,9 +257,12 @@ def main() -> int:
     cfg.timeframe = args.timeframe
     cfg.n_assets = args.nassets
     cfg.INITIAL_CAPITAL = float(args.capital)
-    cfg.TP_MULT = float(args.tp_mult)
-    cfg.SL_WIDEN_MULT = float(args.sl_widen_mult)
-    cfg.PARTIAL_TP_R = float(args.partial_tp_r)
+    cfg.MAX_SL_FRAC = 1e9
+    cfg.SL_WIDEN_MULT = float(args.sl_widen_mult) if args.sl_widen_mult is not None else 1.0
+    if args.tp_mult is not None:
+        cfg.TP_MULT = float(args.tp_mult)
+    if args.partial_tp_r is not None:
+        cfg.PARTIAL_TP_R = float(args.partial_tp_r)
 
     if args.enable_sell:
         cfg.GAUGE_DISABLE_SELL = False
@@ -425,6 +430,18 @@ def main() -> int:
                     except Exception:
                         pass
 
+                    if not args.use_tp_mult:
+                        try:
+                            _fi_r = int(getattr(sig, 'feat_idx', -1))
+                            if 0 <= _fi_r < len(ad.geodesic_accel):
+                                _tgt_move = float(bot.compute_geodesic_target(
+                                    float(sig.price), float(ad.geodesic_accel[_fi_r]),
+                                    float(ad.friction[_fi_r]), float(ad.delta_gap[_fi_r]), cfg,
+                                ))
+                                if _tgt_move > 0 and np.isfinite(_tgt_move):
+                                    sig.tp1 = (float(sig.price) + _tgt_move) if sig.action == 'BUY' else max(1e-9, float(sig.price) - _tgt_move)
+                        except Exception:
+                            pass
                     rec_counter += 1
                     card, payload = _build_recommendation_card(
                         bot, exchange, sig, ad, live_px, rec_counter, cfg.INITIAL_CAPITAL
