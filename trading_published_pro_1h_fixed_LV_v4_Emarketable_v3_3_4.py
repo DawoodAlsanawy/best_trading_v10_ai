@@ -1698,6 +1698,7 @@ def _default_assets():
         "IO/USDT",     # آي أو نت - رافعة 50x
 #        "ZK/USDT",     # zkSync - رافعة 50x
         "LISTA/USDT",  # ليستا - رافعة 50x
+        "EVAA/USDT",
         "TAIKO/USDT",  # تايكو - رافعة 50x
         "ZRO/USDT",    # لاير زيرو - رافعة 50x
         "G/USDT",      # جي - رافعة 50x
@@ -25571,7 +25572,7 @@ if __name__=="__main__":
     main()
 
 # to run the project use the command 
-# trading_published_pro_1h_fixed_LV_v4.py --nassets 100 --timeframe 4h --enable-sell --sell-gauge-pct 100 --tp-mult 7 --sl-widen-mult 0.8 --partial-tp-r 3 --maxcon 4 --workers 4 --history-days 730 --po-wait-s 300 --be-escape --be-escape-move-r 0.3 --be-escape-min-profit-r 0.1 --no-be-escape-ema --no-dynamic-trail --heat-max 0.05 --capital 14.14 --rule-filter --rule-min-score 3  --history-days 185 --timeframe 1h --analytics
+# python trading_published_pro_1h_fixed_LV_v4_Emarketable_v3_3_4.py --nassets 100 --timeframe 4h --enable-sell --sell-gauge-pct 85 --tp-mult 7 --sl-widen-mult 1.3 --partial-tp-r 3 --maxcon 1 --workers 4 --po-wait-s 300 --be-escape --be-escape-move-r 0.3 --be-escape-min-profit-r 0.0 --no-be-escape-ema --no-dynamic-trail --heat-max 0.05 --capital 19 --rule-filter --history-days 730 --entry-exec marketable --timeframe 4h --max-hold 200 --analytics
 
 # [LIVE-PARITY-FIXES] applied
 # [LIVE-BEESC-FIX-APPLIED]
