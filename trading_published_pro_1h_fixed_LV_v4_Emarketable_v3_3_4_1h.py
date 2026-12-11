@@ -470,7 +470,7 @@ class Config:
     TF_SECONDS: int = 3600        # seconds per bar
     TF_HOURS: float = 1.0         # hours per bar
     # ══ [NOTIONAL CAP — anti-compounding] ══
-    MAX_ABS_NOTIONAL: float = 200_000.0     # tuned for alt liquidity
+    MAX_ABS_NOTIONAL: float = 50_000.0     # tuned for alt liquidity
     # ══ [DYNAMIC TRAILING — volatility-scaled] ══
     TRAIL_DYNAMIC: bool = True
     TRAIL_KAPPA: float = 0.30                # tuned to 1h timeframe
@@ -508,8 +508,8 @@ class Config:
 #    SL_MIN_SIGMA: float = 1.0             # أدنى SL بوحدة σ
 #    SL_MAX_SIGMA: float = 5.0             # أقصى SL بوحدة σ
     SL_REF_KAPPA: float = 3.0 # 1.2     # كان 2.0
-    SL_MIN_SIGMA: float = 2.0 # 3.0     # كان 1.0
-    SL_MAX_SIGMA: float = 5.0 # 8.0     # كان 5.0
+    SL_MIN_SIGMA: float = 2.5 # 3.0     # كان 1.0
+    SL_MAX_SIGMA: float = 8.0 # 8.0     # كان 5.0
     N_HOURS: float = 96.0                 # نافذة الميزات (ساعات)
     W_HOURS: float = 80.0                 # نافذة الإنتروبيا
     L_HOURS: float = 40.0                 # نافذة الهندسة
@@ -1698,7 +1698,7 @@ def _default_assets():
         "IO/USDT",     # آي أو نت - رافعة 50x
 #        "ZK/USDT",     # zkSync - رافعة 50x
         "LISTA/USDT",  # ليستا - رافعة 50x
-        "EVAA/USDT",    
+#        "EVAA/USDT",    
         "TAIKO/USDT",  # تايكو - رافعة 50x
         "ZRO/USDT",    # لاير زيرو - رافعة 50x
         "G/USDT",      # جي - رافعة 50x
@@ -10198,10 +10198,10 @@ def filter_signals_rules(signals, assets) -> List:
         except Exception:
             kept.append(sig)
             continue
-        if sig.action=="buy" and n_match >= CFG.RULE_MIN_SCORE_BUY:
+        if sig.action=="BUY" and n_match >= CFG.RULE_MIN_SCORE_BUY:
             rejected += 1
             continue
-        if sig.action=="sell" and n_match >= CFG.RULE_MIN_SCORE_SELL:
+        if sig.action=="SELL" and n_match >= CFG.RULE_MIN_SCORE_SELL:
             rejected += 1
             continue
         kept.append(sig)

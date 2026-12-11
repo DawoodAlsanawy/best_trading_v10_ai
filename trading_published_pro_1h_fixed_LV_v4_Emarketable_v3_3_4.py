@@ -507,9 +507,9 @@ class Config:
 #    SL_REF_KAPPA: float = 2.0             # SL/σ = κ × uncertainty / (1 + fric×5)
 #    SL_MIN_SIGMA: float = 1.0             # أدنى SL بوحدة σ
 #    SL_MAX_SIGMA: float = 5.0             # أقصى SL بوحدة σ
-    SL_REF_KAPPA: float = 1.5 # 1.2     # كان 2.0
-    SL_MIN_SIGMA: float = 1.0 # 3.0     # كان 1.0
-    SL_MAX_SIGMA: float = 5.0 # 8.0     # كان 5.0
+    SL_REF_KAPPA: float = 3.0 # 1.5 # 1.2     # كان 2.0
+    SL_MIN_SIGMA: float = 2.5 # 1.0 # 3.0     # كان 1.0
+    SL_MAX_SIGMA: float = 8.0 # 8.0     # كان 5.0
     N_HOURS: float = 24.0                 # نافذة الميزات (ساعات)
     W_HOURS: float = 20.0                 # نافذة الإنتروبيا
     L_HOURS: float = 10.0                 # نافذة الهندسة
@@ -10198,10 +10198,10 @@ def filter_signals_rules(signals, assets) -> List:
         except Exception:
             kept.append(sig)
             continue
-        if sig.action=="buy" and n_match >= CFG.RULE_MIN_SCORE_BUY:
+        if sig.action=="BUY" and n_match >= CFG.RULE_MIN_SCORE_BUY:
             rejected += 1
             continue
-        if sig.action=="sell" and n_match >= CFG.RULE_MIN_SCORE_SELL:
+        if sig.action=="SELL" and n_match >= CFG.RULE_MIN_SCORE_SELL:
             rejected += 1
             continue
         kept.append(sig)
