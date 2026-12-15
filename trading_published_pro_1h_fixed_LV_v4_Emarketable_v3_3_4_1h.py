@@ -270,7 +270,7 @@ class Config:
     EMA_SPAN: int = 200; ATR_PERIOD: int = 14
 
     W_CURV: float=1.0; W_VOL: float=1.0; W_ENTROPY: float=2.0
-    W_HMM: float=2.0; W_FREE_E: float=1.0; MIN_SCORE: int=-3
+    W_HMM: float=2.0; W_FREE_E: float=1.0; MIN_SCORE: int=3
 
     CURV_THRESHOLD: float=0.01; DH_ENTROPY_THRESHOLD: float=0.005
     DH_HMM_UPPER: float=0.01;  DH_HMM_LOWER: float=-0.01
@@ -508,13 +508,13 @@ class Config:
 #    SL_MIN_SIGMA: float = 1.0             # أدنى SL بوحدة σ
 #    SL_MAX_SIGMA: float = 5.0             # أقصى SL بوحدة σ
     SL_REF_KAPPA: float = 3.0 # 1.2     # كان 2.0
-    SL_MIN_SIGMA: float = 2.5 # 3.0     # كان 1.0
-    SL_MAX_SIGMA: float = 8.0 # 8.0     # كان 5.0
+    SL_MIN_SIGMA: float = 2.0 # 3.0     # كان 1.0
+    SL_MAX_SIGMA: float = 5.0 # 8.0     # كان 5.0
     N_HOURS: float = 96.0                 # نافذة الميزات (ساعات)
     W_HOURS: float = 80.0                 # نافذة الإنتروبيا
     L_HOURS: float = 40.0                 # نافذة الهندسة
-    ADV_HOURS: float = 96.0               # نافذة ADV
-    ADV_BARS: int = 96.0                   # يُضبط ديناميكياً في main()
+    ADV_HOURS: float = 24.0               # نافذة ADV
+    ADV_BARS: int = 24.0                   # يُضبط ديناميكياً في main()
     # ══ [UNIFIED ENTRY LOGIC] ══
     # منطق موحّد بمرحلتين:
     #   Stage 1: أمر Limit عند tunnel_entry_p، انتظر UNIFIED_WAIT_BARS_1H.

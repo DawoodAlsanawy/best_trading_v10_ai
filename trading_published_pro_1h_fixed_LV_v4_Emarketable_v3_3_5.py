@@ -1,6 +1,6 @@
+# ═══ [TS-UNIT-AND-GAUGE-PATCH-APPLIED] ═══
 # ═══ [DYNAMIC-SL-PARITY-PATCH-APPLIED] ═══
 # ═══ [SLICER-PARALLEL-DEFERRED-V3-APPLIED] ═══
-# ═══ [MAIN-RAW-SIGNAL-LEVELS-APPLIED] ═══
 # ═══ [PHASE3-SLICER-V1-APPLIED] ═══
 # ═══ [PHASE2-HARDENED-V1-APPLIED] ═══
 # ═══ [PHASE1-HARDENED-V1-APPLIED] ═══
@@ -137,7 +137,7 @@ _load_dotenv()
 WATCH_REMOVED = True
 # ═════════════════════════════════════════════════════════════════════
 
-os.environ["LOKY_MAX_CPU_COUNT"] = "4"
+os.environ["LOKY_MAX_CPU_COUNT"] = "1"
 # [Level-1] Prevent BLAS/OpenMP thread oversubscription in workers
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -321,8 +321,8 @@ class Config:
     DRAWDOWN_REDUCE_AT_50: float=0.30   # [ABL3c] 0.50 -> 0.30
     DRAWDOWN_REDUCE_AT_70: float=0.50   # [ABL3c] 0.70 -> 0.50
 
-    MAX_CONCURRENT_ASSETS: int   = 3   # [ABL6] 5 -> 3
-    CORRELATION_THRESHOLD: float = 0.70
+    MAX_CONCURRENT_ASSETS: int   = 1   # [ABL6] 5 -> 3
+    CORRELATION_THRESHOLD: float = 1.0
 
     MAX_HOLD_BARS: int = 15
 
@@ -471,7 +471,7 @@ class Config:
     TF_SECONDS: int = 3600        # seconds per bar
     TF_HOURS: float = 1.0         # hours per bar
     # ══ [NOTIONAL CAP — anti-compounding] ══
-    MAX_ABS_NOTIONAL: float = 200_000.0     # tuned for alt liquidity
+    MAX_ABS_NOTIONAL: float = 20000000_000.0     # tuned for alt liquidity
     # ══ [DYNAMIC TRAILING — volatility-scaled] ══
     TRAIL_DYNAMIC: bool = True
     TRAIL_KAPPA: float = 0.30                # tuned to 1h timeframe
@@ -2365,11 +2365,13 @@ def _align_subbars(main_index, sub_df, sub_per_main, tf_sec):
         return sub_highs, sub_lows, sub_closes
 
     try:
-        sub_ts_ns = sub_df.index.asi8
+        sub_ts_ns = (sub_df.index.as_unit('ns').asi8
+                     if hasattr(sub_df.index, 'as_unit') else sub_df.index.asi8)
         sub_high_vals  = sub_df['High'].values.astype(np.float64)
         sub_low_vals   = sub_df['Low'].values.astype(np.float64)
         sub_close_vals = sub_df['Close'].values.astype(np.float64)
-        main_ns = main_index.asi8
+        main_ns = (main_index.as_unit('ns').asi8
+                   if hasattr(main_index, 'as_unit') else main_index.asi8)
         tf_ns = int(tf_sec * 1_000_000_000)
 
         # ══ [PERF-FIX] Vectorized alignment ══
@@ -4073,19 +4075,10 @@ def _recompute_entry_geometry_at_market(sig, ad, entry_ci, entry_fi, cfg):
 
         if sig.action == "BUY":
             sl_new = S_new - sl_dist_new
+            tp_new = S_new + (sl_dist_new * 2.0)
         else:
             sl_new = S_new + sl_dist_new
-        if getattr(cfg, 'USE_GEODESIC_TARGET', True):
-            _geo_tp2 = compute_geodesic_target(
-                S_new, ad.geodesic_accel[entry_fi], ad.friction[entry_fi], ad.delta_gap[entry_fi], cfg
-            )
-            if _geo_tp2 > 0 and np.isfinite(_geo_tp2):
-                tp_new = (S_new + _geo_tp2) if sig.action == "BUY" else max(1e-9, S_new - _geo_tp2)
-            else:
-                tp_new = (S_new + sl_dist_new * 2.0) if sig.action == "BUY" else max(1e-9, S_new - sl_dist_new * 2.0)
-        else:
-            _tp_m2 = float(getattr(cfg, 'TP_MULT', 2.0))
-            tp_new = (S_new + sl_dist_new * _tp_m2) if sig.action == "BUY" else max(1e-9, S_new - sl_dist_new * _tp_m2)
+            tp_new = S_new - (sl_dist_new * 2.0)
 
         return {
             'entry_px': p_current,
@@ -6011,10 +6004,20 @@ def build_signals(assets, mode="backtest"):
     """
     sigs = []
 
+    def _norm_pct_frac(val: float) -> float:
+        v = float(val)
+        if 1.0 < v <= 100.0:
+            v /= 100.0
+        return float(np.clip(v, 0.0, 1.0))
+
     # ══ [GAUGE-FILTER] حساب العتبات العالمية مرة واحدة ══
     _gauge_thr_buy = 0.0
     _gauge_thr_sell = 0.0
+    _gauge_thr_sell_rnd = 0.0
     if getattr(CFG, 'GAUGE_FILTER_ENABLED', False):
+        _pct_buy = _norm_pct_frac(CFG.GAUGE_PERCENTILE_BUY)
+        _pct_sell = _norm_pct_frac(CFG.GAUGE_PERCENTILE_SELL)
+        _pct_sell_rnd = _norm_pct_frac(getattr(CFG, 'SELL_GAUGE_PCT', 0.95))
         _gauge_pool = []
         for _sym, _ad in assets.items():
             try:
@@ -6033,22 +6036,21 @@ def build_signals(assets, mode="backtest"):
 
         if len(_gauge_pool) >= int(CFG.GAUGE_MIN_SAMPLES):
             _gauge_arr = np.array(_gauge_pool)
-            _gauge_thr_buy = float(np.percentile(
-                _gauge_arr, CFG.GAUGE_PERCENTILE_BUY * 100
-            ))
-            _gauge_thr_sell = float(np.percentile(
-                _gauge_arr, CFG.GAUGE_PERCENTILE_SELL * 100
-            ))
+            _gauge_thr_buy = float(np.percentile(_gauge_arr, _pct_buy * 100.0))
+            _gauge_thr_sell = float(np.percentile(_gauge_arr, _pct_sell * 100.0))
+            _gauge_thr_sell_rnd = float(np.percentile(_gauge_arr, _pct_sell_rnd * 100.0))
             # ══ [SPAM-FIX] اطبع فقط عند تغيّر الـ pool ══
             _pool_size = len(_gauge_pool)
             _last_size = getattr(build_signals, '_last_gauge_pool_size', 0)
             if abs(_pool_size - _last_size) > _pool_size * 0.05:
+                _sell_pct_lbl = int(round((_pct_sell_rnd if getattr(CFG, 'SELL_ENABLED', False) else _pct_sell) * 100))
+                _sell_thr_lbl = _gauge_thr_sell_rnd if getattr(CFG, 'SELL_ENABLED', False) else _gauge_thr_sell
                 log.info(
                     f"[Gauge-Filter] thresholds: "
-                    f"BUY>p{int(CFG.GAUGE_PERCENTILE_BUY*100)}="
+                    f"BUY>p{int(round(_pct_buy * 100))}="
                     f"{_gauge_thr_buy:.5f}, "
-                    f"SELL>p{int(CFG.GAUGE_PERCENTILE_SELL*100)}="
-                    f"{_gauge_thr_sell:.5f} "
+                    f"SELL>p{_sell_pct_lbl}="
+                    f"{_sell_thr_lbl:.5f} "
                     f"(pool={_pool_size})"
                 )
                 build_signals._last_gauge_pool_size = _pool_size
@@ -6169,17 +6171,11 @@ def build_signals(assets, mode="backtest"):
                     if action == "BUY" and _gf < _gauge_thr_buy:
                         continue
                     if action == "SELL":
-                        if getattr(CFG, 'SELL_ENABLED', False):
-                            # Recompute percentile-based threshold on the fly
-                            _pct_s = float(getattr(CFG, 'SELL_GAUGE_PCT',
-                                                    0.95))
-                            _thr_s = np.percentile(_gauge_arr, _pct_s * 100) \
-                                     if len(_gauge_pool) > 0 else _gauge_thr_sell
-                            if _gf < _thr_s:
-                                continue
-                        else:
-                            if _gf < _gauge_thr_sell:
-                                continue
+                        _thr_s = (_gauge_thr_sell_rnd
+                                  if getattr(CFG, 'SELL_ENABLED', False)
+                                  else _gauge_thr_sell)
+                        if _gf < _thr_s:
+                            continue
                 except Exception:
                     pass
 
@@ -6240,21 +6236,11 @@ def build_signals(assets, mode="backtest"):
             tunnel_entry_p = (p - _entry_dip) if action == "BUY" \
                              else (p + _entry_dip)
             
-            # حساب الوقف والهدف الفيزيائي الأصلي بناءً على سعر النفق
+            # حساب الوقف والهدف بناءً على سعر النفق (Limit Entry)
             sl_dist = compute_geodesic_stop(tunnel_entry_p, ad, fi, CFG)
             sl = tunnel_entry_p - sl_dist if action == "BUY" else tunnel_entry_p + sl_dist
-            if getattr(CFG, 'USE_GEODESIC_TARGET', True):
-                _geo_tp = compute_geodesic_target(
-                    tunnel_entry_p, ad.geodesic_accel[fi], ad.friction[fi], ad.delta_gap[fi], CFG
-                )
-                if _geo_tp > 0 and np.isfinite(_geo_tp):
-                    tp1 = (tunnel_entry_p + _geo_tp) if action == "BUY" else max(1e-9, tunnel_entry_p - _geo_tp)
-                else:
-                    _tp_mult = float(getattr(CFG, 'TP_MULT', 1.5))
-                    tp1 = (tunnel_entry_p + sl_dist * _tp_mult) if action == "BUY" else max(1e-9, tunnel_entry_p - sl_dist * _tp_mult)
-            else:
-                _tp_mult = float(getattr(CFG, 'TP_MULT', 1.5))
-                tp1 = (tunnel_entry_p + sl_dist * _tp_mult) if action == "BUY" else max(1e-9, tunnel_entry_p - sl_dist * _tp_mult)
+            _tp_mult = float(getattr(CFG, 'TP_MULT', 1.5))
+            tp1 = tunnel_entry_p + (sl_dist * _tp_mult) if action == "BUY" else tunnel_entry_p - (sl_dist * _tp_mult)
             
 
             # حظر الصفقات الهشة التي تكون تكلفتها أكبر من ربحها
@@ -7519,7 +7505,19 @@ def _precompute_watch_fills(assets, signals):
     return result
 
 def _ts_to_ci(ad, ts):
-    idx = int(np.searchsorted(ad.timestamps.asi8, ts.value, side='right') - 1)
+    ts_ns = getattr(ad, '_ts_ns', None)
+    if ts_ns is None:
+        tidx = ad.timestamps
+        ts_ns = (tidx.as_unit('ns').asi8
+                 if hasattr(tidx, 'as_unit') else tidx.asi8)
+        try:
+            ad._ts_ns = ts_ns
+        except Exception:
+            pass
+    if not isinstance(ts, pd.Timestamp):
+        ts = pd.Timestamp(ts)
+    t_val = int(ts.as_unit('ns').value) if hasattr(ts, 'as_unit') else int(ts.value)
+    idx = int(np.searchsorted(ts_ns, t_val, side='right') - 1)
     return max(0, min(idx, len(ad.closes)-1))
 
 
@@ -9655,7 +9653,7 @@ def _asset_cache_key(sym: str, timeframe: str, df, cfg) -> Optional[str]:
         f"KMIN={cfg.K_MIN}|KMAX={cfg.K_MAX}|"
         f"KQ={cfg.KQUANT_ALPHA}|TRAIN={cfg.TRAIN_FRACTION}|"
         f"LEVBASE={cfg.LEVERAGE_BASE}|LEVMIN={cfg.LEVERAGE_MIN}|"
-        f"LEVMAX={cfg.LEVERAGE_MAX}"
+        f"LEVMAX={cfg.LEVERAGE_MAX}|PATCH=TS2"
     )
     raw = (f"{sym}|{timeframe}|{n}|{first_ts}|{last_ts}|"
            f"{first_c:.6f}|{last_c:.6f}|{cfg_sig}")
@@ -24618,9 +24616,7 @@ def main():
                    help="BEEsc-Cancel skipped if nearest swing "
                         "support/resistance was BROKEN by close")
     p.add_argument("--tp-mult", type=float, default=None,
-                   help="Override TP_MULT (disables raw geodesic target)")
-    p.add_argument("--use-tp-mult", action="store_true",
-                   help="Use fixed TP_MULT instead of raw compute_geodesic_target")
+                   help="Override TP_MULT")
     p.add_argument("--partial-tp-r", type=float, default=None,
                    help="Override PARTIAL_TP_R")
     p.add_argument("--sl-widen-mult", type=float, default=None,
@@ -25252,9 +25248,11 @@ def main():
         CFG.GAUGE_FILTER_ENABLED = True
         log.info("[Gauge] Filter ENABLED")
     if args.gauge_buy_pct is not None:
-        CFG.GAUGE_PERCENTILE_BUY = float(args.gauge_buy_pct)
+        _gbp = float(args.gauge_buy_pct)
+        CFG.GAUGE_PERCENTILE_BUY = (_gbp / 100.0) if (1.0 < _gbp <= 100.0) else _gbp
     if args.gauge_sell_pct is not None:
-        CFG.GAUGE_PERCENTILE_SELL = float(args.gauge_sell_pct)
+        _gsp = float(args.gauge_sell_pct)
+        CFG.GAUGE_PERCENTILE_SELL = (_gsp / 100.0) if (1.0 < _gsp <= 100.0) else _gsp
     if args.gauge_disable_sell:
         CFG.GAUGE_DISABLE_SELL = True
         log.info("[Gauge] SELL DISABLED — BUY-only mode")
@@ -25268,13 +25266,9 @@ def main():
     if getattr(args, "no_breakeven", False):
         CFG.BREAKEVEN_ENABLED = False
         log.info("[Ablation] BREAKEVEN DISABLED")
-    if getattr(args, "use_tp_mult", False):
-        CFG.USE_GEODESIC_TARGET = False
     if getattr(args, "tp_mult", None) is not None:
         CFG.TP_MULT = float(args.tp_mult)
-        CFG.USE_GEODESIC_TARGET = False
-        log.info(f"[Ablation] TP_MULT = {CFG.TP_MULT} (raw geodesic target disabled)")
-    log.info(f"[RawLevels] MAX_SL_FRAC={CFG.MAX_SL_FRAC} SL_WIDEN_MULT={CFG.SL_WIDEN_MULT} USE_GEODESIC_TARGET={CFG.USE_GEODESIC_TARGET}")
+        log.info(f"[Ablation] TP_MULT = {CFG.TP_MULT}")
     if getattr(args, "partial_tp_r", None) is not None:
         CFG.PARTIAL_TP_R = float(args.partial_tp_r)
         log.info(f"[Ablation] PARTIAL_TP_R = {CFG.PARTIAL_TP_R}")
@@ -25295,13 +25289,9 @@ def main():
     if getattr(args, "no_breakeven", False):
         CFG.BREAKEVEN_ENABLED = False
         log.info("[Ablation] BREAKEVEN DISABLED")
-    if getattr(args, "use_tp_mult", False):
-        CFG.USE_GEODESIC_TARGET = False
     if getattr(args, "tp_mult", None) is not None:
         CFG.TP_MULT = float(args.tp_mult)
-        CFG.USE_GEODESIC_TARGET = False
-        log.info(f"[Ablation] TP_MULT = {CFG.TP_MULT} (raw geodesic target disabled)")
-    log.info(f"[RawLevels] MAX_SL_FRAC={CFG.MAX_SL_FRAC} SL_WIDEN_MULT={CFG.SL_WIDEN_MULT} USE_GEODESIC_TARGET={CFG.USE_GEODESIC_TARGET}")
+        log.info(f"[Ablation] TP_MULT = {CFG.TP_MULT}")
     if getattr(args, "partial_tp_r", None) is not None:
         CFG.PARTIAL_TP_R = float(args.partial_tp_r)
         log.info(f"[Ablation] PARTIAL_TP_R = {CFG.PARTIAL_TP_R}")
@@ -25321,7 +25311,11 @@ def main():
     if args.sell_min_zdev is not None:
         CFG.SELL_MIN_ZDEV = float(args.sell_min_zdev)
     if args.sell_gauge_pct is not None:
-        CFG.SELL_GAUGE_PCT = float(args.sell_gauge_pct)
+        _sgp = float(args.sell_gauge_pct)
+        if 1.0 < _sgp <= 100.0:
+            log.info(f"[Gauge] normalized --sell-gauge-pct {_sgp} -> {_sgp / 100.0:.4f}")
+            _sgp /= 100.0
+        CFG.SELL_GAUGE_PCT = _sgp
     if args.sell_require_ema_down:
         CFG.SELL_REQUIRE_EMA_DOWN = True
     if args.sell_major_only:

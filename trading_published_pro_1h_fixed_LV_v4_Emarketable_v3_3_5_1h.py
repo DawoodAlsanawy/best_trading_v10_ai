@@ -1154,6 +1154,8 @@ class Config:
     LIVE_DEFERRED_MISS_TP_FRAC: float = 0.45
     LIVE_DEFERRED_CHECK_1M_EXTREMES: bool = True
 
+
+    USE_GEODESIC_TARGET = True
 CFG = Config()
 
 

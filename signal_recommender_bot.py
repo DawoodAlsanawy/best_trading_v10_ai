@@ -233,17 +233,13 @@ def main() -> int:
     ap.add_argument("--enable-sell", action="store_true")
     ap.add_argument("--sell-gauge-pct", type=float, default=0.85)
     ap.add_argument("--sell-require-ema-down", action="store_true")
-    ap.add_argument("--tp-mult", type=float, default=None)
-    ap.add_argument("--sl-widen-mult", type=float, default=None)
-    ap.add_argument("--partial-tp-r", type=float, default=None)
-    ap.add_argument("--use-tp-mult", action="store_true",
-                    help="Use CFG.TP_MULT instead of raw compute_geodesic_target")
+    ap.add_argument("--tp-mult", type=float, default=7.0)
+    ap.add_argument("--sl-widen-mult", type=float, default=1.3)
+    ap.add_argument("--partial-tp-r", type=float, default=3.0)
     ap.add_argument("--rule-filter", action="store_true")
     ap.add_argument("--rule-min-score", type=int, default=None)
     ap.add_argument("--max-age-s", type=float, default=900.0,
                     help="Max seconds after bar close to still publish a signal (default: 900s)")
-    ap.add_argument("--maxcon", type=int, default=0,
-                    help="Max top opportunities to publish per bar/cycle (0 = unlimited, 1 = best only)")
     ap.add_argument("--poll-secs", type=int, default=10)
     ap.add_argument("--cards-file", default="recommendations_cards.txt")
     ap.add_argument("--jsonl-file", default="recommendations_log.jsonl")
@@ -259,12 +255,9 @@ def main() -> int:
     cfg.timeframe = args.timeframe
     cfg.n_assets = args.nassets
     cfg.INITIAL_CAPITAL = float(args.capital)
-    cfg.MAX_SL_FRAC = 1e9
-    cfg.SL_WIDEN_MULT = float(args.sl_widen_mult) if args.sl_widen_mult is not None else 1.0
-    if args.tp_mult is not None:
-        cfg.TP_MULT = float(args.tp_mult)
-    if args.partial_tp_r is not None:
-        cfg.PARTIAL_TP_R = float(args.partial_tp_r)
+    cfg.TP_MULT = float(args.tp_mult)
+    cfg.SL_WIDEN_MULT = float(args.sl_widen_mult)
+    cfg.PARTIAL_TP_R = float(args.partial_tp_r)
 
     if args.enable_sell:
         cfg.GAUGE_DISABLE_SELL = False
@@ -405,7 +398,6 @@ def main() -> int:
                         bot.compute_rule_thresholds(assets)
                     sigs = bot.filter_signals_rules(sigs, assets)
 
-                candidates = []
                 for sig in sigs:
                     sym = str(sig.symbol)
                     ad = assets.get(sym)
@@ -417,23 +409,12 @@ def main() -> int:
                     key = f"{sym}|{int(ts_u.timestamp())}|{sig.action}"
                     if key in seen:
                         continue
+
                     bar_close_ep = float(ts_u.timestamp()) + float(tf_sec)
                     age_s = time.time() - bar_close_ep
                     if age_s > float(args.max_age_s):
                         seen[key] = time.time()
                         continue
-                    candidates.append((int(ts_u.timestamp()), float(sig.score), sig, sym, ad, key))
-
-                candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                if int(args.maxcon) > 0 and len(candidates) > int(args.maxcon):
-                    _total_c = len(candidates)
-                    for _, _, _, _, _, _sk_key in candidates[int(args.maxcon):]:
-                        seen[_sk_key] = time.time()
-                    _save_seen(args.seen_file, seen)
-                    candidates = candidates[:int(args.maxcon)]
-                    print(f"[MaxCon] Selected top {len(candidates)}/{_total_c} opportunity(ies) by score.")
-
-                for _, _, sig, sym, ad, key in candidates:
 
                     # Fetch live ticker price for the recommendation card
                     live_px = float(sig.price)
@@ -444,18 +425,6 @@ def main() -> int:
                     except Exception:
                         pass
 
-                    if not args.use_tp_mult:
-                        try:
-                            _fi_r = int(getattr(sig, 'feat_idx', -1))
-                            if 0 <= _fi_r < len(ad.geodesic_accel):
-                                _tgt_move = float(bot.compute_geodesic_target(
-                                    float(sig.price), float(ad.geodesic_accel[_fi_r]),
-                                    float(ad.friction[_fi_r]), float(ad.delta_gap[_fi_r]), cfg,
-                                ))
-                                if _tgt_move > 0 and np.isfinite(_tgt_move):
-                                    sig.tp1 = (float(sig.price) + _tgt_move) if sig.action == 'BUY' else max(1e-9, float(sig.price) - _tgt_move)
-                        except Exception:
-                            pass
                     rec_counter += 1
                     card, payload = _build_recommendation_card(
                         bot, exchange, sig, ad, live_px, rec_counter, cfg.INITIAL_CAPITAL

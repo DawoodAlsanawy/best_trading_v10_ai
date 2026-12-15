@@ -136,7 +136,7 @@ _load_dotenv()
 WATCH_REMOVED = True
 # ═════════════════════════════════════════════════════════════════════
 
-os.environ["LOKY_MAX_CPU_COUNT"] = "4"
+os.environ["LOKY_MAX_CPU_COUNT"] = "1"
 # [Level-1] Prevent BLAS/OpenMP thread oversubscription in workers
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -320,8 +320,8 @@ class Config:
     DRAWDOWN_REDUCE_AT_50: float=0.30   # [ABL3c] 0.50 -> 0.30
     DRAWDOWN_REDUCE_AT_70: float=0.50   # [ABL3c] 0.70 -> 0.50
 
-    MAX_CONCURRENT_ASSETS: int   = 3   # [ABL6] 5 -> 3
-    CORRELATION_THRESHOLD: float = 0.70
+    MAX_CONCURRENT_ASSETS: int   = 1   # [ABL6] 5 -> 3
+    CORRELATION_THRESHOLD: float = 1.0
 
     MAX_HOLD_BARS: int = 15
 
