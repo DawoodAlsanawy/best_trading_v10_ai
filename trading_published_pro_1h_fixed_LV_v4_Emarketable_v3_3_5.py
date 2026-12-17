@@ -752,7 +752,7 @@ class Config:
     # often BELOW the SL distance. So SL moved above entry on tiny moves
     # and killed 52% of trades with a "profitable SL" that capped gains.
     # New design: trailing only activates after N × sl_dist_initial of MFE.
-    TRAIL_ACTIVATE_AT_R: float = 1.5    # activate at +1R of profit
+    TRAIL_ACTIVATE_AT_R: float = 1.0    # activate at +1R of profit
 
     # ══ [FIX 2 — REGIME FILTER] ══
     # Skip signals when EMA200 slope (over lookback) is too steep
@@ -808,7 +808,7 @@ class Config:
     # ══ [BEEsc-INTENT-FIX] — NEW FIELDS ══
     # لا تُطلق BEEsc إذا وصلت الصفقة إلى ربح ≥ هذا الحد (بوحدات R).
     # هذا يحمي "منطقة الربح" — حماياتها الخاصة (Partial/Trail/TP) تتولاها.
-    BREAKEVEN_ESCAPE_MFE_GUARD_R: float = 0.50
+    BREAKEVEN_ESCAPE_MFE_GUARD_R: float = 1.0
     # استخدم high للكشف عن الارتداد (أدق من close، يمنع إلغاء cancel الوهمي)
     BREAKEVEN_ESCAPE_CANCEL_USE_HIGH: bool = True
     # مهلة مسموحة بين إغلاق صفقة وإعادة فتحها في نفس الرمز داخل BEEsc-Cancel
