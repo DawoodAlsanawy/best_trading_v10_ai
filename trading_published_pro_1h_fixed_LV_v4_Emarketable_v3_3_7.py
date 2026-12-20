@@ -4,6 +4,7 @@
 # ═══ [PARALLEL-BATCH-ENTRY-PATCH-APPLIED] ═══
 # ═══ [CAPITAL-ISOLATED-TO-BACKTEST-PATCH-APPLIED] ═══
 # ═══ [PO-WAIT-PRE-DISCOVERY-PATCH-APPLIED] ═══
+# ═══ [CANDLE-ROLLOVER-SYNC-PATCH-APPLIED] ═══
 # ═══ [DYNAMIC-SL-PARITY-PATCH-APPLIED] ═══
 # ═══ [SLICER-PARALLEL-DEFERRED-V3-APPLIED] ═══
 # ═══ [PHASE3-SLICER-V1-APPLIED] ═══
@@ -1033,7 +1034,9 @@ class Config:
     LIVE_PARALLEL_OHLCV: bool = True
     LIVE_OHLCV_WORKERS: int = 8
     LIVE_KM_CACHE_HOURS: float = 12.0     # reuse KMeans model; refreshed off-close in background
-    LIVE_WAKE_ON_CLOSE: bool = True        # wake right at candle close + 0.4s
+    LIVE_WAKE_ON_CLOSE: bool = True        # wake right after candle close
+    LIVE_WAKE_DELAY_S: float = 2.5         # wait past exchange rollover before fetching
+    LIVE_STRICT_ROLLOVER_GUARD: bool = True  # skip signals from symbols missing new forming bar
     LIVE_MAX_ENTRY_GAP_SIGMA: float = 3.0  # sanity cap in sigma_bar (0=disabled)
     LIVE_ALLOW_CROSSED_LIMIT: bool = True  # on crossed target / -5022 -> Limit @ target
 
@@ -1824,16 +1827,23 @@ def effective_bars(base_bars_1h: int) -> int:
 # § 2.04  Smart OHLCV Refresh Detection
 # ════════════════════════════════════════════════════════════════
 
+_EXCH_CLOCK_OFFSET_S: float = 0.0   # exchange_server_s - local_s
+
+
+def _exchange_now_s() -> float:
+    return time.time() + float(_EXCH_CLOCK_OFFSET_S)
+
+
 def _needs_ohlcv_refresh(cached_df, tf_sec: int) -> bool:
     """
-    True if a new bar has opened since the last cached bar.
-    Saves ~98% of fetch_ohlcv calls on 1h timeframe.
+    True if a new bar has opened on exchange server time since the last cached bar.
+    Saves ~98% of fetch_ohlcv calls on 1h/4h timeframes.
     """
     if cached_df is None or len(cached_df) == 0:
         return True
     try:
         last_bar_open_ts = int(cached_df.index[-1].timestamp())
-        now_ts = int(time.time())
+        now_ts = int(_exchange_now_s())
         current_open_ts = (now_ts // max(tf_sec, 1)) * max(tf_sec, 1)
         return last_bar_open_ts < current_open_ts
     except Exception:
@@ -22622,6 +22632,20 @@ def run_live(cfg, exchange):
                 _defer_heal = (len(_need_fetch_syms) > 10)
                 _keep = int(getattr(CFG, 'LIVE_TAIL_BARS', 8000))
                 _min_bars = int(getattr(CFG, 'LIVE_MIN_BARS_FOR_PROCESS', 2000))
+                _cur_open_ts_ro = (int(_exchange_now_s()) // max(_tf_sec_local, 1)) * max(_tf_sec_local, 1)
+
+                def _merge_fetched_candles(_sym_m, _nc_m):
+                    df_new = pd.DataFrame(_nc_m, columns=['ts','Open','High','Low','Close','Volume'])
+                    df_new['ts'] = pd.to_datetime(df_new['ts'], unit='ms', utc=True)
+                    df_new = df_new.set_index('ts').astype(float)
+                    df_combined = pd.concat([cached_data[_sym_m], df_new])
+                    cached_data[_sym_m] = (df_combined[
+                        ~df_combined.index.duplicated(keep='last')
+                    ].sort_index().tail(_keep))
+                    if not _defer_heal:
+                        cached_data[_sym_m] = _live_heal_gaps(
+                            exchange, _sym_m, cfg.timeframe, cached_data[_sym_m], _tf_sec_local)
+
                 for sym in _need_fetch_syms:
                     new_candles, _ferr = _fetched_map.get(sym, (None, None))
                     if _ferr is not None or not new_candles:
@@ -22630,17 +22654,40 @@ def run_live(cfg, exchange):
                         continue
                     try:
                         _ohlcv_fetched += 1
-                        df_new = pd.DataFrame(new_candles, columns=['ts','Open','High','Low','Close','Volume'])
-                        df_new['ts'] = pd.to_datetime(df_new['ts'], unit='ms', utc=True)
-                        df_new = df_new.set_index('ts').astype(float)
-                        df_combined = pd.concat([cached_data[sym], df_new])
-                        cached_data[sym] = (df_combined[
-                            ~df_combined.index.duplicated(keep='last')
-                        ].sort_index().tail(_keep))
-                        if not _defer_heal:
-                            cached_data[sym] = _live_heal_gaps(
-                                exchange, sym, cfg.timeframe, cached_data[sym], _tf_sec_local)
+                        _merge_fetched_candles(sym, new_candles)
+                    except Exception as e:
+                        log.warning(f"فشل التحديث اللحظي لـ {sym}: {e}")
 
+                # Retry symbols whose latest bar has NOT yet rolled over to _cur_open_ts_ro
+                _lagging_retry = [
+                    s for s in _need_fetch_syms
+                    if s in cached_data and len(cached_data[s]) > 0
+                    and int(cached_data[s].index[-1].timestamp()) < _cur_open_ts_ro
+                ]
+                if _lagging_retry and getattr(CFG, 'LIVE_STRICT_ROLLOVER_GUARD', True):
+                    log.info(f"[RolloverGuard] {len(_lagging_retry)} symbol(s) awaiting new bar — retrying in 1.2s...")
+                    time.sleep(1.2)
+                    if _oh_workers > 1 and len(_lagging_retry) > 1:
+                        with ThreadPoolExecutor(max_workers=min(_oh_workers, len(_lagging_retry))) as _rx:
+                            for _rs, _rnc, _rerr in _rx.map(_fetch_sym_ohlcv, _lagging_retry):
+                                if _rerr is None and _rnc:
+                                    try:
+                                        _merge_fetched_candles(_rs, _rnc)
+                                    except Exception:
+                                        pass
+                    else:
+                        for _rs_one in _lagging_retry:
+                            _rs, _rnc, _rerr = _fetch_sym_ohlcv(_rs_one)
+                            if _rerr is None and _rnc:
+                                try:
+                                    _merge_fetched_candles(_rs, _rnc)
+                                except Exception:
+                                    pass
+
+                for sym in _need_fetch_syms:
+                    if sym not in cached_data or len(cached_data[sym]) < 2:
+                        continue
+                    try:
                         _lc_ts = _last_closed_bar_ts(cached_data[sym], _tf_sec_local)
                         _current_last_closed[sym] = _lc_ts
 
@@ -23842,12 +23889,27 @@ def run_live(cfg, exchange):
                     and getattr(CFG, 'REV_PARITY_NO_SOFTCAP', True)):
                 effective_max = min(cfg.MAX_CONCURRENT_ASSETS, max(_soft_cap, _n_open + 1))
 
+            _cur_open_ts_chk = (int(_exchange_now_s()) // max(_tf_sec_local, 1)) * max(_tf_sec_local, 1)
+            _rollover_lagging_syms = {
+                _ls for _ls, _lad in assets.items()
+                if _lad is not None and len(_lad.timestamps) >= 2
+                and int(pd.Timestamp(_lad.timestamps[-1]).timestamp()) < _cur_open_ts_chk
+            }
+
             if (len(open_pos_live) < effective_max
                     or getattr(CFG, 'REVERSAL_CONFIRM_ENABLED', False)):
                 # توليد الإشارة يمرر وضعية التداول اللحظية لكسر وهم الزمن
                 # [Filter] إعادة التعيين في كل دورة live (عدّاد دوري)
                 _filter_reset_stats()
                 sigs = deduplicate_signals(build_signals(assets, mode=cfg.mode))
+                if getattr(CFG, 'LIVE_STRICT_ROLLOVER_GUARD', True) and _rollover_lagging_syms:
+                    _n_before_ro = len(sigs)
+                    sigs = [s for s in sigs if s.symbol not in _rollover_lagging_syms]
+                    if len(sigs) < _n_before_ro:
+                        log.info(
+                            f"[RolloverGuard] deferred {_n_before_ro - len(sigs)} signal(s) "
+                            f"from {len(_rollover_lagging_syms)} lagging symbol(s) awaiting new forming bar"
+                        )
                 _opp_snaps = {}
                 for _sg_a in sigs:
                     _opp_snaps[id(_sg_a)] = _audit_build_opp_snapshot(_sg_a, assets.get(_sg_a.symbol))
@@ -24370,7 +24432,8 @@ def run_live(cfg, exchange):
                             continue
                         if not _is_live_signal_consumed(_rem_sig.symbol, _rem_sig):
                             _mark_live_signal_consumed(_rem_sig.symbol, _rem_sig)
-                    _LIVE_CONSUMED_SIGNALS[_latest_bar_key] = time.time()
+                    if not (getattr(CFG, 'LIVE_STRICT_ROLLOVER_GUARD', True) and _rollover_lagging_syms):
+                        _LIVE_CONSUMED_SIGNALS[_latest_bar_key] = time.time()
                     _save_live_consumed_signals()
 
             # ══ Periodic reconcile ══
@@ -24433,8 +24496,9 @@ def run_live(cfg, exchange):
             _loop_ok(loop_iter, open_pos_live)   # [REV-FIX v2] resets error streak + heartbeat
             sleep_time = max(0.0, cfg.LIVE_POLL_SECS - (time.time() - t0))
             if getattr(CFG, 'LIVE_WAKE_ON_CLOSE', True) and _tf_sec_local >= 60:
-                _now_w = time.time()
-                _next_close_w = ((int(_now_w) // _tf_sec_local) + 1) * _tf_sec_local + 0.4
+                _now_w = _exchange_now_s()
+                _wake_delay = float(getattr(CFG, 'LIVE_WAKE_DELAY_S', 2.5))
+                _next_close_w = ((int(_now_w) // _tf_sec_local) + 1) * _tf_sec_local + _wake_delay
                 _to_close_w = _next_close_w - _now_w
                 if 0.0 < _to_close_w < sleep_time:
                     sleep_time = _to_close_w
@@ -24461,10 +24525,14 @@ def _check_time_sync(exchange, warn_threshold_s: float = 30.0) -> bool:
     Compare exchange server time with local time.
     Warn if drift > threshold. Returns True if OK, False if drift.
     """
+    global _EXCH_CLOCK_OFFSET_S
     try:
+        _t0_ts = time.time()
         server_ms = exchange.fetch_time()
+        _t1_ts = time.time()
         server_s = float(server_ms) / 1000.0
-        local_s = time.time()
+        local_s = 0.5 * (_t0_ts + _t1_ts)
+        _EXCH_CLOCK_OFFSET_S = server_s - local_s
         drift = abs(local_s - server_s)
         if drift > warn_threshold_s:
             log.warning(f"[TimeSync] local drift = {drift:.1f}s "
