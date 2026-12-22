@@ -316,8 +316,8 @@ class Config:
     SL_FACTOR: float = 0.5
     TP_BETAS: Tuple = (1.5,)
 
-    FUNDING_RATE_COST: float = 0.0001
-    FUNDING_INTERVAL_BARS: int = 8
+    FUNDING_RATE_COST: float = 0.01
+    FUNDING_INTERVAL_BARS: int = 8 # ثمان شموع ساعة او شمعتين اربع ساعات
 
     MAX_DRAWDOWN_HALT: float   = 1.00
     REDUCED_RISK_MULT: float   = 0.25
@@ -395,7 +395,7 @@ class Config:
     FILL_ADVERSE_SELECTION_BPS: float = 3.0 # expected adverse cost baseline
 
     # ══ [BACKTEST REALISM — Penetration & Fill Search] ══
-    FILL_PENETRATION_BPS: float = 0.0            # 0.01% penetration required
+    FILL_PENETRATION_BPS: float = 0.02            # 0.01% penetration required إنتظار لمس سعر الأمر 
     # [FILL-WINDOW] 15 bars was too tight: with σ_bar ≈ 1%, the theoretical
     # probability of reaching a 1% dip within 15 bars is only ~40%.
     # 25 bars recovers roughly +15pp fill rate on 1h without letting the
