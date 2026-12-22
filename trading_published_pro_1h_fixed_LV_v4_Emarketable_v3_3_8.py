@@ -6,6 +6,7 @@
 # ═══ [PO-WAIT-PRE-DISCOVERY-PATCH-APPLIED] ═══
 # ═══ [CANDLE-ROLLOVER-SYNC-PATCH-APPLIED] ═══
 # ═══ [MAKER-LIVE-PARITY-PATCH-APPLIED] ═══
+# ═══ [SLOT-MARGIN-CAP-PATCH-APPLIED] ═══
 # ═══ [DYNAMIC-SL-PARITY-PATCH-APPLIED] ═══
 # ═══ [SLICER-PARALLEL-DEFERRED-V3-APPLIED] ═══
 # ═══ [PHASE3-SLICER-V1-APPLIED] ═══
@@ -329,6 +330,8 @@ class Config:
     DRAWDOWN_REDUCE_AT_70: float=0.50   # [ABL3c] 0.70 -> 0.50
 
     MAX_CONCURRENT_ASSETS: int   = 1   # [ABL6] 5 -> 3
+    SLOT_MARGIN_CAP_ENABLED: bool = True   # divide capital/free margin fairly across maxcon slots
+    SLOT_MARGIN_BUFFER_FRAC: float = 0.98  # 2% fee/rounding buffer on slot margin
     CORRELATION_THRESHOLD: float = 1.0
 
     MAX_HOLD_BARS: int = 15
@@ -8984,7 +8987,19 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
                 log.debug(f"[LiqGate] {sym} REJECT at backtest entry")
                 continue
 
-        max_notional = capital * dynamic_leverage
+        if getattr(CFG, 'SLOT_MARGIN_CAP_ENABLED', True):
+            _bt_used_m = sum(float(getattr(p, '_margin_used', 0.0)) for p in open_pos.values())
+            _bt_free_m = max(0.0, capital - _bt_used_m)
+            _bt_pend_n = len(pending_bt_slots) if 'pending_bt_slots' in dir() else 0
+            _bt_slots_left = max(1, int(CFG.MAX_CONCURRENT_ASSETS) - len(open_pos) - _bt_pend_n)
+            _bt_buf_f = float(getattr(CFG, 'SLOT_MARGIN_BUFFER_FRAC', 0.98))
+            _bt_slot_m = _bt_buf_f * min(
+                capital / max(int(CFG.MAX_CONCURRENT_ASSETS), 1),
+                _bt_free_m / _bt_slots_left,
+            )
+            max_notional = _bt_slot_m * dynamic_leverage
+        else:
+            max_notional = capital * dynamic_leverage
         qty = min(qty, max_notional / opt_px)
 
         # ══ [NOTIONAL CAP] ══
@@ -9006,7 +9021,9 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
             if not _rec_ok:
                 continue
 
-        # Store risk_frac for heat accounting
+        # Store effective post-cap risk_frac for accurate heat accounting
+        if equity_base > 1e-9:
+            risk_frac = float(min(risk_frac, (qty * delta) / equity_base))
         sig.dynamic_risk = float(risk_frac)   # ← critical: heat tracking uses this
 
         # تنفيذ الانزلاق (Taker عند Marketable، و 0 عند Maker)
@@ -9053,7 +9070,7 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
             and ad.sub_highs is not None and ad.sub_lows is not None
             and ad.sub_per_main >= 2
         )
-        open_pos[sym] = OpenPosition(
+        _pos_obj = OpenPosition(
             symbol=sym, signal=sig,
             entry_px=eff_px, pos_size=qty, trail_sl=sl_h,
             entry_cap=capital, entry_ci=opt_ci,
@@ -9066,6 +9083,8 @@ def simulate_portfolio(signals, assets, corr_matrix, mode="backtest"):
             entry_sub_idx=opt_sub_idx,
             entry_is_taker=_is_mkt_entry,
         )
+        _pos_obj._margin_used = float((qty * eff_px) / max(float(dynamic_leverage), 1.0))
+        open_pos[sym] = _pos_obj
 
     for sym, pos in list(open_pos.items()):
         ad = assets[sym]
@@ -24419,7 +24438,16 @@ def run_live(cfg, exchange):
                             if dynamic_leverage < int(cfg.LEVERAGE_MIN):
                                 _audit_emit_opp(_op_s, 'REJECTED', f'lev_cap({dynamic_leverage}x<{cfg.LEVERAGE_MIN}x)')
                                 continue
-                            max_notional = min(cap_live, _virtual_free) * dynamic_leverage
+                            if getattr(CFG, 'SLOT_MARGIN_CAP_ENABLED', True):
+                                _rem_slots_p2 = max(1, _slots_left - len(_approved_batch))
+                                _lv_buf_f = float(getattr(CFG, 'SLOT_MARGIN_BUFFER_FRAC', 0.98))
+                                _slot_m_cap = _lv_buf_f * min(
+                                    cap_live / max(int(cfg.MAX_CONCURRENT_ASSETS), 1),
+                                    _virtual_free / _rem_slots_p2,
+                                )
+                                max_notional = _slot_m_cap * dynamic_leverage
+                            else:
+                                max_notional = min(cap_live, _virtual_free) * dynamic_leverage
                             _eff_min_not, _ = _get_symbol_min_limits(exchange, sym, lmt)
                             if max_notional < _eff_min_not:
                                 _audit_emit_opp(_op_s, 'REJECTED', f'min_notional(max=${max_notional:.2f}<min=${_eff_min_not:.2f})')
@@ -24437,6 +24465,8 @@ def run_live(cfg, exchange):
                                 if not _rec_ok_lv:
                                     _audit_emit_opp(_op_s, 'REJECTED', f'min_notional(size=${qty*lmt:.2f}<min=${_eff_min_not:.2f})')
                                     continue
+                            if equity_base > 1e-9:
+                                risk_frac = float(min(risk_frac, (qty * delta) / equity_base))
                             sig.dynamic_risk = float(risk_frac)
                             _est_margin = (qty * lmt) / max(float(dynamic_leverage), 1.0)
                             _virtual_free = max(0.0, _virtual_free - _est_margin)
@@ -24558,7 +24588,13 @@ def run_live(cfg, exchange):
                         equity_base = max(cap_live - cfg.CAPITAL_FLOOR, 0.0)
                         qty_risk_based = (equity_base * risk_frac) / delta
                         dynamic_leverage = compute_adaptive_leverage(symbol=sym, sig=sig, open_pos_live=open_pos_live, capital=cap_live, peak_capital=peak_cap_live, corr_cache=corr_cache, exchange=exchange, cfg=cfg)
-                        max_notional = min(cap_live, float(_LV_STATE.get('free', cap_live))) * dynamic_leverage
+                        _fb_free = float(_LV_STATE.get('free', cap_live))
+                        if getattr(CFG, 'SLOT_MARGIN_CAP_ENABLED', True):
+                            _fb_slots = max(1, int(cfg.MAX_CONCURRENT_ASSETS) - len(open_pos_live) - len(_PENDING_ORDERS))
+                            _fb_buf = float(getattr(CFG, 'SLOT_MARGIN_BUFFER_FRAC', 0.98))
+                            max_notional = _fb_buf * min(cap_live / max(int(cfg.MAX_CONCURRENT_ASSETS), 1), _fb_free / _fb_slots) * dynamic_leverage
+                        else:
+                            max_notional = min(cap_live, _fb_free) * dynamic_leverage
                         qty = cap_notional(min(qty_risk_based, max_notional / lmt), lmt)
                         _eff_min_not, _ = _get_symbol_min_limits(exchange, sym, lmt)
                         if qty * lmt < _eff_min_not:
@@ -24732,6 +24768,10 @@ def main():
     p.add_argument("--min-risk",    type=float, default=None)
     p.add_argument("--lambda-k",    type=float, default=None)
     p.add_argument("--leverage",    type=int,   default=None)
+    p.add_argument("--lev-min",     type=int,   default=None,
+                   help="Override LEVERAGE_MIN floor (default 5; e.g. 15 or 20 for large capital)")
+    p.add_argument("--no-slot-margin-cap", action="store_true",
+                   help="Disable fair per-slot margin cap across maxcon")
     p.add_argument("--sl-factor",   type=float, default=None)
     p.add_argument("--min-score",   type=int,   default=None)
     p.add_argument("--max-hold",    type=int,   default=None)
@@ -25187,6 +25227,12 @@ def main():
     if args.min_risk  is not None: CFG.MIN_RISK  = args.min_risk
     if args.lambda_k  is not None: CFG.LAMBDA_KELLY = args.lambda_k
     if args.leverage  is not None: CFG.LEVERAGE  = args.leverage
+    if getattr(args, "lev_min", None) is not None:
+        CFG.LEVERAGE_MIN = max(1, int(args.lev_min))
+        log.info(f"[Leverage] LEVERAGE_MIN = {CFG.LEVERAGE_MIN}x")
+    if getattr(args, "no_slot_margin_cap", False):
+        CFG.SLOT_MARGIN_CAP_ENABLED = False
+        log.warning("[MarginCap] SLOT_MARGIN_CAP_ENABLED DISABLED")
     if args.sl_factor is not None: CFG.SL_FACTOR = args.sl_factor
     if args.min_score is not None: CFG.MIN_SCORE = args.min_score
     if args.max_hold  is not None: CFG.MAX_HOLD_BARS = args.max_hold
