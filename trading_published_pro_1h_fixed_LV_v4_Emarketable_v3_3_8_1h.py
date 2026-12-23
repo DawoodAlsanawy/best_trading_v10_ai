@@ -26065,7 +26065,7 @@ if __name__=="__main__":
     main()
 
 # to run the project use the command 
-# python trading_published_pro_1h_fixed_LV_v4_Emarketable_v3_3_4.py --nassets 100 --timeframe 4h --enable-sell --sell-gauge-pct 85 --tp-mult 7 --sl-widen-mult 1.3 --partial-tp-r 3 --maxcon 1 --workers 4 --po-wait-s 300 --be-escape --be-escape-move-r 0.3 --be-escape-min-profit-r 0.0 --no-be-escape-ema --no-dynamic-trail --heat-max 0.05 --capital 19 --rule-filter --history-days 730 --entry-exec marketable --timeframe 4h --max-hold 200 --analytics
+# python trading_published_pro_1h_fixed_LV_v4_Emarketable_v3_3_8_1h.py --nassets 100 --timeframe 4h --enable-sell --sell-gauge-pct 0 --sl-widen-mult 0.8 --partial-tp-r 3 --tp-mult 7 --maxcon 8 --workers 1 --po-wait-s 3600 --be-escape --no-be-escape-ema --be-escape-move-r 0.0 --be-escape-min-profit-r 0.1 --no-dynamic-trail --heat-max 0.20 --capital 10 --history-days 365 --entry-exec maker --timeframe 1h --max-hold 200
 
 # [LIVE-PARITY-FIXES] applied
 # [LIVE-BEESC-FIX-APPLIED]
