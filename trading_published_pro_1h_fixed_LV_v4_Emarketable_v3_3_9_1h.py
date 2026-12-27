@@ -417,7 +417,7 @@ class Config:
     # ══ [POST-ONLY EXECUTION] ══
     PO_PENETRATION_BPS: float = 1.0      # match backtest's FILL_PENETRATION_BPS
     PO_MAX_WAIT_S: int = 0 # 200              # entry wait time (per attempt)
-    PO_EXIT_MAX_WAIT_S: int = 45          # reduced from 180 to prevent long blocking
+#    PO_EXIT_MAX_WAIT_S: int = 300          # reduced from 180 to prevent long blocking
     PO_REPRICE_S: float = 3.0            # cancel/replace interval
     PO_FILL_THRESHOLD: float = 0.50      # accept partial if ≥ 50%
     PO_EXIT_FALLBACK_MARKET: bool = True # exit → market after timeout
@@ -25443,6 +25443,8 @@ def main():
                    help="[V3] Dynamic Maker clamp ceiling in bps (default: 60.0)")
     p.add_argument("--deferred-miss-tp-frac", type=float, default=None,
                    help="[V3] TP progress fraction that invalidates a deferred signal (default: 0.45)")
+    p.add_argument("--trail-active-at-r", type=float, default=None,
+                   help="[V3]Overwrite TRAIL_ACTIVATE_AT_R  (default: 1.5)")
     args = p.parse_args()
 
     # ══ [MFAL] CLI wiring ══
@@ -25802,6 +25804,8 @@ def main():
         CFG.LIVE_MAKER_CLAMP_MAX_CAP_BPS = float(args.clamp_max_cap_bps)
     if getattr(args, "deferred_miss_tp_frac", None) is not None:
         CFG.LIVE_DEFERRED_MISS_TP_FRAC = float(args.deferred_miss_tp_frac)
+    if getattr(args, "trail_active_at_r", None) is not None:
+        CFG.TRAIL_ACTIVATE_AT_R = float(args.trail_active_at_r)
     if CFG.SLICER_ENABLED and CFG.mode in ('live', 'testnet'):
         log.info(
             f"[Slicer] ENABLED | max_chunk=${CFG.SLICER_MAX_CHUNK_USD:,.0f} "
@@ -26346,7 +26350,7 @@ if __name__=="__main__":
     main()
 
 # to run the project use the command 
-# python trading_published_pro_1h_fixed_LV_v4_Emarketable_v3_3_8_1h.py --nassets 100 --timeframe 4h --enable-sell --sell-gauge-pct 0 --sl-widen-mult 0.8 --partial-tp-r 3 --tp-mult 7 --maxcon 8 --workers 1 --po-wait-s 3600 --be-escape --no-be-escape-ema --be-escape-move-r 0.0 --be-escape-min-profit-r 0.1 --no-dynamic-trail --heat-max 0.20 --capital 10 --history-days 365 --entry-exec maker --timeframe 1h --max-hold 200
+# python trading_published_pro_1h_fixed_LV_v4_Emarketable_v3_3_9_1h.py --nassets 100 --timeframe 1h --enable-sell --sell-gauge-pct 0 --sl-widen-mult 0.9 --partial-tp-r 3 --tp-mult 7 --maxcon 8 --workers 4 --po-wait-s 3600 --be-escape --be-escape-move-r 0.0 --be-escape-min-profit-r 0.1 --no-dynamic-trail --heat-max 0.20 --capital 10.45  --entry-exec maker --timeframe 1h --max-hold 200 --no-be-escape-ema  --history-days 240 --trail-active-at-r 1.5
 
 # [LIVE-PARITY-FIXES] applied
 # [LIVE-BEESC-FIX-APPLIED]
