@@ -774,7 +774,7 @@ class Config:
     # Skip signals when EMA200 slope (over lookback) is too steep
     # relative to ATR. Mean-reversion hates trending markets.
     REGIME_FILTER_ENABLED: bool = False
-    REGIME_EMA_LOOKBACK: int = 50
+    REGIME_EMA_LOOKBACK: int = 200
     REGIME_SLOPE_ATR_MAX: float = 2.0   # |slope×bars|/ATR > this → skip
 
     # ══ [FIX 3 — TIME-BASED KILL] ══
@@ -1870,7 +1870,7 @@ _SUBBARS_TF_MAP = {
     "15m": "1m",   # 15 sub-bars
     "30m": "5m",   # 6 sub-bars
     "1h":  "5m",   # 12 sub-bars
-    "2h":  "15m",  # 8 sub-bars
+    "2h":  "5m",  # 8 sub-bars
     "4h":  "5m",  # 16 sub-bars
     "6h":  "30m",  # 12 sub-bars
     "8h":  "30m",  # 16 sub-bars
@@ -25046,7 +25046,7 @@ def main():
     p.add_argument("--k-min",       type=int,   default=None)
     p.add_argument("--k-max",       type=int,   default=None)
     p.add_argument("--timeframe",
-                   choices=["1m", "5m", "15m", "30m", "1h", "4h", "1d"],
+                   choices=["1m", "5m", "15m", "30m", "1h","2h", "4h", "1d"],
                    default="4h")
     p.add_argument("--history-days",       type=int,   default=None)
     p.add_argument("--end-date", type=str, default=None,
@@ -25100,6 +25100,8 @@ def main():
                    help="Override ML threshold (0-1)")
     p.add_argument("--rule-filter", action="store_true",
                    help="Enable rule-based failure-pattern filter (no ML)")
+    p.add_argument("--regime-filter", action="store_true",
+                   help="Enable Regime filter It prevents us from opening the door to creativity and does not move in a direction contrary to interference.")
     p.add_argument("--rule-min-score-buy", type=int, default=None,
                    help="Reject if #failure-rules matched >= this (default 2)")
     p.add_argument("--rule-min-score-sell", type=int, default=None,
@@ -25753,6 +25755,8 @@ def main():
         CFG.RULE_MIN_SCORE_BUY = int(args.rule_min_score_buy)
     if args.rule_min_score_sell is not None:
         CFG.RULE_MIN_SCORE_SELL = int(args.rule_min_score_sell)
+    if args.regime_filter:
+        CFG.REGIME_FILTER_ENABLED = True
     if args.max_notional is not None:
         CFG.MAX_ABS_NOTIONAL = float(args.max_notional)
     if getattr(args, "no_strict_parity", False):
@@ -26351,7 +26355,8 @@ if __name__=="__main__":
 
 # to run the project use the command 
 # python trading_published_pro_1h_fixed_LV_v4_Emarketable_v3_3_9_1h.py --nassets 100 --timeframe 1h --enable-sell --sell-gauge-pct 0 --sl-widen-mult 0.9 --partial-tp-r 3 --tp-mult 7 --maxcon 8 --workers 4 --po-wait-s 3600 --be-escape --be-escape-move-r 0.0 --be-escape-min-profit-r 0.1 --no-dynamic-trail --heat-max 0.20 --capital 10.45  --entry-exec maker --timeframe 1h --max-hold 200 --no-be-escape-ema  --history-days 240 --trail-active-at-r 1.5
-
+# or the command 
+# python trading_published_pro_1h_fixed_LV_v4_Emarketable_v3_3_9_1h.py --nassets 100 --timeframe 1h --enable-sell --sell-gauge-pct 0 --sl-widen-mult 0.9 --partial-tp-r 3 --tp-mult 7 --maxcon 8 --workers 4 --po-wait-s 3600 --be-escape --be-escape-move-r 0.0 --be-escape-min-profit-r 0.1 --no-dynamic-trail --heat-max 0.20 --capital 10.45  --entry-exec maker --timeframe 1h --max-hold 200 --no-be-escape-ema  --maker-iceberg-usd 500 --maker-stealth-bps 8 --maker-jitter --history-days 550 --trail-active-at-r 1.5  --trail-sync-to-subbars
 # [LIVE-PARITY-FIXES] applied
 # [LIVE-BEESC-FIX-APPLIED]
 # [LIVE-PARITY-SPEED-APPLIED]
