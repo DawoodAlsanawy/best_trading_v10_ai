@@ -26,7 +26,7 @@ from datetime import datetime
 from typing import List
 
 
-DEFAULT_TARGET = "trading_published_pro_1h_fixed_LV_v4_Emarketable_v3_3_10_1h.py"
+DEFAULT_TARGET = "trading_published_pro_1h_fixed_LV_v4_Emarketable_v3_3_10.py"
 PATCH_MARKER = "# ═══ [SL-FILTER-NO-CLIP-PATCH-APPLIED] ═══"
 
 
