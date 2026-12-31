@@ -439,7 +439,7 @@ class Config:
     # Default False → preserves current ticker-based behavior.
     TRAIL_USE_SUBBARS_ONLY: bool = False
     TRAIL_ACTIVATE_MFE: float = 0.004    # activate after 0.4% MFE
-    TRAIL_DISTANCE: float = 0.0015        # trail 0.3% below peak
+    TRAIL_DISTANCE: float = 0.001        # trail 0.3% below peak
     TRAIL_MIN_STEP: float = 0.0005       # only move SL if improvement ≥ 0.05%
 
     # ══ [PORTFOLIO RISK BUDGET] ══

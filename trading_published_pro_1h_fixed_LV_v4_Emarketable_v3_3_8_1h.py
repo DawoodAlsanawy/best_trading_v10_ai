@@ -7,6 +7,8 @@
 # ═══ [CANDLE-ROLLOVER-SYNC-PATCH-APPLIED] ═══
 # ═══ [MAKER-LIVE-PARITY-PATCH-APPLIED] ═══
 # ═══ [SLOT-MARGIN-CAP-PATCH-APPLIED] ═══
+# ═══ [BAR-CLOSE-POST-ENTRY-PATCH-APPLIED] ═══
+# ═══ [WALLET-ONLY-DD-PATCH-APPLIED] ═══
 # ═══ [DYNAMIC-SL-PARITY-PATCH-APPLIED] ═══
 # ═══ [SLICER-PARALLEL-DEFERRED-V3-APPLIED] ═══
 # ═══ [PHASE3-SLICER-V1-APPLIED] ═══
@@ -437,7 +439,7 @@ class Config:
     # Default False → preserves current ticker-based behavior.
     TRAIL_USE_SUBBARS_ONLY: bool = False
     TRAIL_ACTIVATE_MFE: float = 0.004    # activate after 0.4% MFE
-    TRAIL_DISTANCE: float = 0.0015        # trail 0.3% below peak
+    TRAIL_DISTANCE: float = 0.001        # trail 0.3% below peak
     TRAIL_MIN_STEP: float = 0.0005       # only move SL if improvement ≥ 0.05%
 
     # ══ [PORTFOLIO RISK BUDGET] ══
@@ -619,8 +621,8 @@ class Config:
     LIVE_TAIL_BARS: int = 800
     LIVE_MIN_BARS_FOR_PROCESS: int = 300
     # ══ [LIQ AWARENESS] Liquidation safety envelope ══
-    LIQ_SAFETY_MULT: float = 1.5          # SL gap × this < Liq gap
-    LIQ_EMERGENCY_PROGRESS: float = 0.7    # 70% toward Liq → emergency exit
+    LIQ_SAFETY_MULT: float = 3.5          # SL gap × this < Liq gap
+    LIQ_EMERGENCY_PROGRESS: float = 0.85    # 70% toward Liq → emergency exit
     LIQ_FALLBACK_MMR: float = 0.02         # 2% if exchange MMR unavailable
     LIQ_ENABLED: bool = True               # master switch (for testing)
     # ══ [LAYER 7 — Broker-side protective orders] ══
@@ -7976,8 +7978,8 @@ def _advance(pos, ad, to_ci, partial_cb=None, opp_by_sym_ci=None):
                              else "Hard TP")
                 return px, _tp_label, cidx
 
-        # ══ [PARITY-PATCH v1] Close-based checks ONLY on strictly post-entry bars ══
-        if getattr(CFG, 'PARITY_STRICT_BACKTEST', True) and cidx <= pos.entry_ci:
+        # ══ [BAR-CLOSE-POST-ENTRY] Close of entry_ci happens AFTER entry fill ══
+        if getattr(CFG, 'PARITY_STRICT_BACKTEST', True) and cidx < pos.entry_ci:
             continue
 
         if getattr(CFG, 'PARITY_STRICT_BACKTEST', True):
@@ -17683,20 +17685,42 @@ def _lv_exit_net(pos, exec_price, exit_reason) -> float:
     return (_lv_est_net(pos, float(exec_price or 0.0), qty, taker=_exit_is_taker(exit_reason))
             + float(pos.get('_partial_pnl', 0.0)) - _lv_est_funding(pos))
 def _lv_wallet_usdt(bal, fallback=0.0) -> float:
-    # realized wallet balance (excludes unrealized PnL) ≙ backtest `capital` (realized equity)
+    # Strictly realized wallet balance (excludes unrealized PnL) ≙ backtest `capital`
     try:
-        info = bal.get('info') or {}
-        for a in info.get('assets') or []:
-            if str(a.get('asset')) == 'USDT':
-                v = float(a.get('walletBalance') or 0.0)
+        info = bal.get('info')
+        if isinstance(info, list):
+            for a in info:
+                if isinstance(a, dict) and str(a.get('asset')) == 'USDT':
+                    for k in ('walletBalance', 'balance', 'crossWalletBalance'):
+                        if a.get(k) is not None:
+                            v = float(a.get(k) or 0.0)
+                            if v > 0:
+                                return v
+        elif isinstance(info, dict):
+            for a in info.get('assets') or []:
+                if isinstance(a, dict) and str(a.get('asset')) == 'USDT':
+                    if a.get('walletBalance') is not None:
+                        v = float(a.get('walletBalance') or 0.0)
+                        if v > 0:
+                            return v
+                    if a.get('marginBalance') is not None and a.get('unrealizedProfit') is not None:
+                        v = float(a['marginBalance']) - float(a['unrealizedProfit'])
+                        if v > 0:
+                            return v
+            v = float(info.get('totalWalletBalance') or 0.0)
+            if v > 0:
+                return v
+            if info.get('totalMarginBalance') is not None and info.get('totalUnrealizedProfit') is not None:
+                v = float(info['totalMarginBalance']) - float(info['totalUnrealizedProfit'])
                 if v > 0:
                     return v
-        v = float(info.get('totalWalletBalance') or 0.0)
-        if v > 0:
-            return v
-        v = float((bal.get('USDT') or {}).get('total') or 0.0)
-        if v > 0:
-            return v
+        # Last-resort: subtract unrealized profit from CCXT total if available
+        tot = float((bal.get('USDT') or {}).get('total') or 0.0)
+        if tot > 0:
+            upnl = 0.0
+            if isinstance(info, dict) and info.get('totalUnrealizedProfit') is not None:
+                upnl = float(info.get('totalUnrealizedProfit') or 0.0)
+            return max(0.0, tot - upnl)
     except Exception:
         pass
     return float(fallback)
@@ -22514,7 +22538,8 @@ def run_live(cfg, exchange):
             _w0 = _lv_wallet_usdt(_bal0, fallback=_free0)
             _LV_STATE['free'] = _free0
             _LV_STATE['bal_ok'] = True
-            _init_wallet = _tot0 if _tot0 > 0 else (_w0 if _w0 > 0 else _free0)
+            _init_wallet = _w0 if _w0 > 0 else (_tot0 if _tot0 > 0 else _free0)
+            _LV_STATE['_wallet_now'] = _init_wallet
             if _init_fixed_cap <= 0:
                 _init_cap = _free0 if str(getattr(CFG, 'LIVE_CAP_BASIS', 'wallet')) == 'free' else _w0
             break
@@ -22569,9 +22594,10 @@ def run_live(cfg, exchange):
                     _kill_switch_trigger(_kill_reason, exchange,
                                           open_pos_live, state_file)
                     return
-                # Automatic triggers (drawdown etc.)
+                # Automatic triggers (drawdown etc.) — strictly realized wallet balance
+                _ks_wallet = float(_LV_STATE.get('_wallet_now') or (cap_live if 'cap_live' in dir() else _last_known_cap))
                 _auto_kill, _auto_reason = _kill_switch_check_auto(
-                    cap_live=cap_live if 'cap_live' in dir() else _last_known_cap,
+                    cap_live=_ks_wallet,
                     cap_peak=peak_cap_live,
                     daily_loss=0.0,
                     consec_losses=0,
@@ -22670,8 +22696,8 @@ def run_live(cfg, exchange):
             try:
                 bal = _safe_api_call(exchange, 'fetch_balance', weight=5.0)
                 # ══ [LIVE-CAPITAL] استخدم LIVE_TRADING_CAPITAL إن كان مضبوطاً.
-                _bal_free = float(bal['USDT'].get('free') or 0)
-                _bal_total = float(bal['USDT'].get('total') or 0)
+                _bal_free = float((bal.get('USDT') or {}).get('free') or 0)
+                _bal_wallet = _lv_wallet_usdt(bal, fallback=_bal_free)
                 _fixed_cap = float(getattr(CFG, 'LIVE_TRADING_CAPITAL', 0.0))
                 if _fixed_cap > 0:
                     cap_live = _fixed_cap
@@ -22681,16 +22707,16 @@ def run_live(cfg, exchange):
                     if str(getattr(CFG, 'LIVE_CAP_BASIS', 'wallet')) == 'free':
                         cap_live = _bal_free
                     else:
-                        cap_live = _lv_wallet_usdt(bal, fallback=_bal_free)
+                        cap_live = _bal_wallet
                 _LV_STATE['free'] = _bal_free
                 _LV_STATE['bal_ok'] = True
                 _last_known_cap = cap_live
-                # [FIX-C5] Track wallet separately for peak
-                _wallet_now = _bal_total if _bal_total > 0 else _bal_free
+                # [WALLET-DD] Strictly use realized walletBalance (excludes unrealized PnL) for peak & DD
+                _wallet_now = _bal_wallet if _bal_wallet > 0 else _bal_free
                 _LV_STATE['_wallet_now'] = _wallet_now
                 # [FIX-C5] Warn if --live-capital > wallet
-                if _fixed_cap > 0 and _bal_total > 0 and _fixed_cap > _bal_total * 1.1:
-                    log.warning(f"[FIX-C5] --live-capital (${_fixed_cap:.2f}) > wallet (${_bal_total:.2f}) x1.1 — over-risk!")
+                if _fixed_cap > 0 and _wallet_now > 0 and _fixed_cap > _wallet_now * 1.1:
+                    log.warning(f"[FIX-C5] --live-capital (${_fixed_cap:.2f}) > wallet (${_wallet_now:.2f}) x1.1 — over-risk!")
             except Exception as e:
                 log.warning(f"[Balance] fetch failed: {e}; "
                             f"using last known ${_last_known_cap:.2f}")
@@ -23142,14 +23168,16 @@ def run_live(cfg, exchange):
                                        open_pos_live, last_exit_time) == 'closed':
                     continue
 
-                # Helper: closed bar opened strictly after position entry_ts
+                # Helper: closed bar CLOSED after position entry_ts (exchange clock)
                 _bar_post_entry = False
                 if ad is not None and entry_ts > 0 and 0 <= (len(ad.closes) - 2) < len(ad.timestamps):
                     try:
                         _bts = pd.Timestamp(ad.timestamps[len(ad.closes) - 2])
                         if _bts.tz is None:
                             _bts = _bts.tz_localize('UTC')
-                        _bar_post_entry = (float(_bts.timestamp()) > float(entry_ts))
+                        _bar_close_ep_lv = float(_bts.timestamp()) + float(_tf_sec_local)
+                        _entry_exch_ep = float(entry_ts) + float(globals().get('_EXCH_CLOCK_OFFSET_S', 0.0))
+                        _bar_post_entry = (_bar_close_ep_lv > (_entry_exch_ep + 2.0))
                     except Exception:
                         _bar_post_entry = False
 
@@ -23935,7 +23963,9 @@ def run_live(cfg, exchange):
                             _bts_be = pd.Timestamp(_ad_be.timestamps[_ci_be])
                             if _bts_be.tz is None:
                                 _bts_be = _bts_be.tz_localize('UTC')
-                            if _ets_be <= 0 or float(_bts_be.timestamp()) <= _ets_be:
+                            _bar_close_be = float(_bts_be.timestamp()) + float(_tf_sec_local)
+                            _ets_exch_be = _ets_be + float(globals().get('_EXCH_CLOCK_OFFSET_S', 0.0))
+                            if _ets_be <= 0 or _bar_close_be <= (_ets_exch_be + 2.0):
                                 continue
                         except Exception:
                             continue
