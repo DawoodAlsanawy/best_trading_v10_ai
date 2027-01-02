@@ -221,7 +221,7 @@ def _save_seen(path: str, seen: Dict[str, float]) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="24/7 Copy-Paste Paper Signal Recommender (uses main QTT bot engine)")
-    ap.add_argument("--bot-file", default="trading_published_pro_1h_fixed_LV_v4_Emarketable_v3_3_4_1h.py",
+    ap.add_argument("--bot-file", default="trading_published_pro_1h_fixed_LV_v4_Emarketable_v3_3_8_1h.py",
                     help="Path to the main QTT bot file")
     ap.add_argument("--timeframe", default="1h", choices=["5m", "15m", "30m", "1h", "4h", "1d"])
     ap.add_argument("--nassets", type=int, default=50)

@@ -1036,7 +1036,7 @@ class Config:
     LIVE_PARALLEL_WORKERS: int = 4
     # ══ [LIVE-PARITY-SPEED] Low-latency candle close & entry parity ══
     LIVE_PARALLEL_OHLCV: bool = True
-    LIVE_OHLCV_WORKERS: int = 8
+    LIVE_OHLCV_WORKERS: int = 4
     LIVE_KM_CACHE_HOURS: float = 12.0     # reuse KMeans model; refreshed off-close in background
     LIVE_WAKE_ON_CLOSE: bool = True        # wake right after candle close
     LIVE_WAKE_DELAY_S: float = 2.5         # wait past exchange rollover before fetching
@@ -1727,6 +1727,12 @@ def _default_assets():
 #        "MEW/USDT",    # ميو - رافعة 50x
         "MERL/USDT",   # ميرلين - رافعة 50x
         "BANANA/USDT", # بانانا - رافعة 50x
+        # السلع
+#        "XAG/USDT", # الفضة رافعة 100x
+#        "XAU/USDT", # الرافعة 100x
+#        "GAS/USDT", #الغاز رافعة 50x
+
+
     ]
 
 def _robust_center_scale(x):
